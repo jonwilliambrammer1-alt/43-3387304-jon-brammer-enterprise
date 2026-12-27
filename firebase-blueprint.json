@@ -1,0 +1,378 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Publicly scoped workspace profile for an authenticated user (zero PII email).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "operator"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record containing the owner email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "AgencyPartner": {
+      "title": "AgencyPartner",
+      "description": "Registered partner agency desk for multi-agency burn notice tracking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 180
+        },
+        "acronym": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "jurisdiction": {
+          "type": "string",
+          "enum": ["federal", "state", "local", "oversight"]
+        },
+        "division": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "liaisonName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "contactChannel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "PAUSED", "OFFBOARDED"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "acronym",
+        "jurisdiction",
+        "division",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AgencyBurnNotice": {
+      "title": "AgencyBurnNotice",
+      "description": "Cloud-synced institutional partner-agency burn notice header.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noticeCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^ABN-[0-9]{4}-[0-9]{3,6}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "MODERATE", "ADVISORY"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "UNDER_REVIEW", "RESOLVED", "RETIRED"]
+        },
+        "targetType": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "targetRef": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "issuerName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "distributionChannel": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "requiredAction": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "effectiveDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "reviewDueDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "integrityHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "recipientCount": {
+          "type": "integer"
+        },
+        "acknowledgedCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "noticeCode",
+        "title",
+        "severity",
+        "status",
+        "targetType",
+        "targetRef",
+        "reason",
+        "issuerName",
+        "distributionChannel",
+        "summary",
+        "requiredAction",
+        "effectiveDate",
+        "reviewDueDate",
+        "integrityHash",
+        "recipientCount",
+        "acknowledgedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AgencyNoticeReceipt": {
+      "title": "AgencyNoticeReceipt",
+      "description": "Per-agency delivery receipt subcollection entry for an agency burn notice.",
+      "type": "object",
+      "properties": {
+        "agencyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agencyAcronym": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "agencyName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "SENT", "ACKNOWLEDGED", "ESCALATED"]
+        },
+        "liaisonNote": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["agencyId", "ownerId", "agencyAcronym", "agencyName", "status", "updatedAt"]
+    },
+    "StrategicDirective": {
+      "title": "StrategicDirective",
+      "description": "Cloud-synced strategic directive stored inside a user's private workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["critical", "high", "standard"]
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "sourceCitations": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "priority",
+        "category",
+        "rationale",
+        "sourceCitations",
+        "completed",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user's workspace profile (non-PII fields only)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only isolated PII document (e.g., info containing email)."
+    },
+    "/users/{userId}/agencyPartners/{agencyId}": {
+      "schema": { "$ref": "#/entities/AgencyPartner" },
+      "description": "Owner-scoped partner agency directory records synced from Burn Noticer Gov."
+    },
+    "/users/{userId}/agencyBurnNotices/{noticeId}": {
+      "schema": { "$ref": "#/entities/AgencyBurnNotice" },
+      "description": "Owner-scoped multi-agency burn notice headers."
+    },
+    "/users/{userId}/agencyBurnNotices/{noticeId}/receipts/{agencyId}": {
+      "schema": { "$ref": "#/entities/AgencyNoticeReceipt" },
+      "description": "Per-agency receipt ledger subcollection bounded under its parent notice."
+    },
+    "/users/{userId}/directives/{directiveId}": {
+      "schema": { "$ref": "#/entities/StrategicDirective" },
+      "description": "Owner-scoped strategic directives."
+    }
+  }
+}

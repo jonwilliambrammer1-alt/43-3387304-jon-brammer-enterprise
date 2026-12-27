@@ -1,0 +1,339 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default-deny everything not explicitly matched below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    // Bootstrapped verified admin check (never trusts unverified email claims).
+    function isAdmin() {
+      return isVerified()
+        && request.auth.token.email == 'jonwilliambrammer1@gmail.com';
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // ---- Validation Blueprints (No existing() or diff() inside!) ----
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidOptionalString(data, 'photoUrl', 500)
+        && data.role in ['member', 'operator']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgencyPartner(data, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'acronym', 'jurisdiction', 'division', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'acronym', 'jurisdiction', 'division',
+          'liaisonName', 'contactChannel', 'status', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 180
+        && data.acronym is string && data.acronym.size() >= 2 && data.acronym.size() <= 32
+        && data.jurisdiction in ['federal', 'state', 'local', 'oversight']
+        && data.division is string && data.division.size() <= 180
+        && isValidOptionalString(data, 'liaisonName', 140)
+        && isValidOptionalString(data, 'contactChannel', 160)
+        && data.status in ['ACTIVE', 'PAUSED', 'OFFBOARDED']
+        && isValidOptionalString(data, 'notes', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgencyBurnNotice(data, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'noticeCode', 'title', 'severity', 'status',
+          'targetType', 'targetRef', 'reason', 'issuerName', 'distributionChannel',
+          'summary', 'requiredAction', 'effectiveDate', 'reviewDueDate',
+          'integrityHash', 'recipientCount', 'acknowledgedCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'noticeCode', 'title', 'severity', 'status',
+          'targetType', 'targetRef', 'reason', 'issuerName', 'distributionChannel',
+          'summary', 'requiredAction', 'effectiveDate', 'reviewDueDate',
+          'integrityHash', 'recipientCount', 'acknowledgedCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.noticeCode is string && data.noticeCode.size() >= 4 && data.noticeCode.size() <= 32
+        && data.noticeCode.matches('^ABN-[0-9]{4}-[0-9]{3,6}$')
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 200
+        && data.severity in ['CRITICAL', 'HIGH', 'MODERATE', 'ADVISORY']
+        && data.status in ['ACTIVE', 'UNDER_REVIEW', 'RESOLVED', 'RETIRED']
+        && data.targetType is string && data.targetType.size() <= 40
+        && data.targetRef is string && data.targetRef.size() <= 200
+        && data.reason is string && data.reason.size() <= 60
+        && data.issuerName is string && data.issuerName.size() <= 160
+        && data.distributionChannel is string && data.distributionChannel.size() <= 140
+        && data.summary is string && data.summary.size() <= 2000
+        && data.requiredAction is string && data.requiredAction.size() <= 1000
+        && data.effectiveDate is string && data.effectiveDate.size() <= 20
+        && data.reviewDueDate is string && data.reviewDueDate.size() <= 20
+        && data.integrityHash is string && data.integrityHash.size() <= 128
+        && data.recipientCount is int && data.recipientCount >= 0 && data.recipientCount <= 500
+        && data.acknowledgedCount is int && data.acknowledgedCount >= 0 && data.acknowledgedCount <= data.recipientCount
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReceipt(data, userId, agencyId) {
+      return data.keys().hasAll([
+          'agencyId', 'ownerId', 'agencyAcronym', 'agencyName', 'status', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'agencyId', 'ownerId', 'agencyAcronym', 'agencyName', 'status', 'liaisonNote', 'updatedAt'
+        ])
+        && isValidId(data.agencyId)
+        && data.agencyId == agencyId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.agencyAcronym is string && data.agencyAcronym.size() >= 1 && data.agencyAcronym.size() <= 32
+        && data.agencyName is string && data.agencyName.size() <= 180
+        && data.status in ['PENDING', 'SENT', 'ACKNOWLEDGED', 'ESCALATED']
+        && isValidOptionalString(data, 'liaisonNote', 500)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDirective(data, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'priority', 'category',
+          'rationale', 'sourceCitations', 'completed', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'priority', 'category',
+          'rationale', 'sourceCitations', 'completed', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 200
+        && data.priority in ['critical', 'high', 'standard']
+        && data.category is string && data.category.size() <= 80
+        && data.rationale is string && data.rationale.size() <= 1000
+        && data.sourceCitations is string && data.sourceCitations.size() <= 300
+        && data.completed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Users (Non-PII Workspace Profile) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && (isAdmin() || existing().uid == request.auth.uid);
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']))
+          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'role', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // ---- Split PII Subcollection (email strictly owner/admin only) ----
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && (isAdmin() || existing().uid == request.auth.uid);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming())
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming())
+          && (isOwner(userId) || isAdmin())
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+
+      // ---- Partner Agency Directory ----
+      match /agencyPartners/{agencyId} {
+        allow get: if isValidId(userId) && isValidId(agencyId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(agencyId)
+          && isValidAgencyPartner(incoming(), userId)
+          && incoming().id == agencyId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(agencyId)
+          && isValidAgencyPartner(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'notes', 'liaisonName', 'contactChannel',
+            'division', 'name', 'acronym', 'jurisdiction', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(agencyId) && (isOwner(userId) || isAdmin());
+      }
+
+      // ---- Multi-Agency Burn Notices ----
+      match /agencyBurnNotices/{noticeId} {
+        allow get: if isValidId(userId) && isValidId(noticeId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(noticeId)
+          && isValidAgencyBurnNotice(incoming(), userId)
+          && incoming().id == noticeId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(noticeId)
+          && isValidAgencyBurnNotice(incoming(), userId)
+          && (isAdmin() || (isOwner(userId) && existing().status != 'RETIRED'))
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().noticeCode == existing().noticeCode
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'severity', 'status', 'targetType', 'targetRef', 'reason',
+            'issuerName', 'distributionChannel', 'summary', 'requiredAction',
+            'effectiveDate', 'reviewDueDate', 'integrityHash',
+            'recipientCount', 'acknowledgedCount', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(noticeId) && (isOwner(userId) || isAdmin());
+
+        // ---- Receipts Subcollection (Master Gate with existsAfter for atomic batched writes) ----
+        match /receipts/{agencyId} {
+          allow get: if isValidId(userId) && isValidId(noticeId) && isValidId(agencyId) && (isOwner(userId) || isAdmin());
+          allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+          allow create: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(noticeId)
+            && isValidId(agencyId)
+            && isValidReceipt(incoming(), userId, agencyId)
+            && incoming().updatedAt == request.time
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/agencyBurnNotices/$(noticeId));
+
+          allow update: if isVerified()
+            && isValidId(userId)
+            && isValidId(noticeId)
+            && isValidId(agencyId)
+            && isValidReceipt(incoming(), userId, agencyId)
+            && (isOwner(userId) || isAdmin())
+            && incoming().agencyId == existing().agencyId
+            && incoming().ownerId == existing().ownerId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'liaisonNote', 'agencyAcronym', 'agencyName', 'updatedAt'
+            ])
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/agencyBurnNotices/$(noticeId));
+
+          allow delete: if isValidId(userId) && isValidId(noticeId) && isValidId(agencyId) && (isOwner(userId) || isAdmin());
+        }
+      }
+
+      // ---- Strategic Directives ----
+      match /directives/{directiveId} {
+        allow get: if isValidId(userId) && isValidId(directiveId) && (isOwner(userId) || isAdmin());
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(directiveId)
+          && isValidDirective(incoming(), userId)
+          && incoming().id == directiveId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(directiveId)
+          && isValidDirective(incoming(), userId)
+          && (isOwner(userId) || isAdmin())
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'priority', 'category', 'rationale', 'sourceCitations', 'completed', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(directiveId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Remix Remix Remix DocuLedger",
+  "description": "Document intelligence and tax-exempt compliance workspace powered by Gemini for analyzing IRS notices and official PDFs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

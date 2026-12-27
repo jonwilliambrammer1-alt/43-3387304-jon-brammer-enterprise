@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="DocuLedger">
+  <rect width="512" height="512" rx="108" fill="#0f172a" />
+  <rect x="88" y="76" width="336" height="360" rx="44" fill="#1e293b" stroke="#334155" stroke-width="10" />
+  <path d="M168 156h176a16 16 0 0 1 16 16v184a16 16 0 0 1-16 16H168a16 16 0 0 1-16-16V172a16 16 0 0 1 16-16z" fill="#1d4ed8" />
+  <rect x="188" y="202" width="136" height="20" rx="10" fill="#ffffff" />
+  <rect x="188" y="244" width="104" height="18" rx="9" fill="#bfdbfe" />
+  <rect x="188" y="284" width="120" height="18" rx="9" fill="#bfdbfe" />
+  <circle cx="348" cy="348" r="56" fill="#0f172a" stroke="#f8fafc" stroke-width="10" />
+  <path d="M324 348l16 16 32-34" fill="none" stroke="#34d399" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
