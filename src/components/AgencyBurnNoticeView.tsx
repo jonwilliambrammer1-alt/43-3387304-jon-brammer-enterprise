@@ -19,6 +19,9 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  Tag,
+  X,
+  Zap,
 } from 'lucide-react';
 import {
   AgencyBurnNoticeRecord,
@@ -42,19 +45,25 @@ import {
   AgencyBurnNoticeTemplate,
   AgencyTrackingHealth,
   buildAgencyTrackingMatrix,
+  collectAgencyNoticeTagCounts,
   computeAgencyBurnNoticeMetrics,
   createAgencyBurnNotice,
   createAgencyPartner,
   crossLogToInternalBurnNotice,
+  deriveAgencyNoticeTags,
   filterAgencyBurnNotices,
   formatAgencyBurnNoticeMarkdown,
+  formatAgencyNoticeTagLabel,
   formatAllAgencyTrackerCsv,
   generateAgencyBurnNoticePdf,
   generateNextAgencyNoticeCode,
   getAgencyDeliveryTone,
   getAgencyHealthTone,
+  getUncoveredActiveAgencies,
   isAgencyNoticeOverdue,
+  isPriorityAgencyNoticeTag,
   markAllReceiptsSent,
+  parseAgencyNoticeTags,
   transitionAgencyNoticeStatus,
   updateAgencyReceiptStatus,
   validateAgencyBurnNoticeInput,
@@ -83,6 +92,16 @@ interface AgencyBurnNoticeViewProps {
   onCrossLogInternal: (notice: BurnNoticeRecord) => void;
   onBriefCore: (prompt: string) => void;
   onSyncDefaultAgencies?: () => number;
+  onActivateAllAgenciesAndNotices?: () => {
+    activatedNotices: number;
+    addedAgencies: number;
+    reactivatedAgencies: number;
+  };
+  onEnsureAllAgenciesActiveCoverage?: () => {
+    createdNoticeCode: string | null;
+    activatedNotices: number;
+    coveredCount: number;
+  };
   onResetSeedData?: () => void;
 }
 
@@ -157,6 +176,8 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
   onCrossLogInternal,
   onBriefCore,
   onSyncDefaultAgencies,
+  onActivateAllAgenciesAndNotices,
+  onEnsureAllAgenciesActiveCoverage,
   onResetSeedData,
 }) => {
   const [subView, setSubView] = useState<AgencySubView>('matrix');
@@ -166,9 +187,11 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
   const [matrixJurisdiction, setMatrixJurisdiction] = useState<AgencyJurisdiction | 'all'>('all');
   const [matrixHealth, setMatrixHealth] = useState<AgencyTrackingHealth | 'all'>('all');
   const [matrixFeedback, setMatrixFeedback] = useState<string | null>(null);
+  const [headerFeedback, setHeaderFeedback] = useState<string | null>(null);
 
   // Tracker filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [statusFilter, setStatusFilter] = useState<BurnNoticeStatus | 'all'>('all');
   const [severityFilter, setSeverityFilter] = useState<BurnNoticeSeverity | 'all'>('all');
   const [agencyFilter, setAgencyFilter] = useState<string>('all');
@@ -204,6 +227,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
   const [formEffectiveDate, setFormEffectiveDate] = useState<string>(getTodayIso);
   const [formReviewDueDate, setFormReviewDueDate] = useState<string>(getDefaultDueDate);
   const [formLinkedInternalCode, setFormLinkedInternalCode] = useState('');
+  const [formTags, setFormTags] = useState('');
   const [formInitialNote, setFormInitialNote] = useState('');
   const [builderError, setBuilderError] = useState<string | null>(null);
   const [lastCreated, setLastCreated] = useState<AgencyBurnNoticeRecord | null>(null);
@@ -241,6 +265,71 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
     () => computeAgencyBurnNoticeMetrics(agencyNotices, agencies, todayIso),
     [agencyNotices, agencies, todayIso]
   );
+
+  const inactiveNoticeCount = useMemo(
+    () => agencyNotices.filter((n) => n.status !== 'ACTIVE').length,
+    [agencyNotices]
+  );
+  const inactiveAgencyCount = useMemo(
+    () => agencies.filter((a) => a.status !== 'ACTIVE').length,
+    [agencies]
+  );
+  const uncoveredActiveAgencies = useMemo(
+    () => getUncoveredActiveAgencies(agencies, agencyNotices),
+    [agencies, agencyNotices]
+  );
+  const hasInactiveAgencyState = inactiveNoticeCount > 0 || inactiveAgencyCount > 0;
+
+  const handleActivateAllAgenciesAndNotices = () => {
+    if (!onActivateAllAgenciesAndNotices) return;
+    const res = onActivateAllAgenciesAndNotices();
+    if (
+      res.activatedNotices === 0 &&
+      res.addedAgencies === 0 &&
+      res.reactivatedAgencies === 0
+    ) {
+      setHeaderFeedback('All registered partner agencies and agency burn notices are already ACTIVE.');
+      return;
+    }
+    const parts: string[] = [];
+    if (res.activatedNotices > 0) {
+      parts.push(
+        `activated ${res.activatedNotices} agency burn notice${res.activatedNotices === 1 ? '' : 's'}`
+      );
+    }
+    if (res.reactivatedAgencies > 0) {
+      parts.push(
+        `reactivated ${res.reactivatedAgencies} agency desk${res.reactivatedAgencies === 1 ? '' : 's'}`
+      );
+    }
+    if (res.addedAgencies > 0) {
+      parts.push(`synced ${res.addedAgencies} missing default agenc${res.addedAgencies === 1 ? 'y' : 'ies'}`);
+    }
+    setHeaderFeedback(`All-agency update complete: ${parts.join(', ')}.`);
+  };
+
+  const handleEnsureAllCoverage = () => {
+    if (!onEnsureAllAgenciesActiveCoverage) return;
+    const res = onEnsureAllAgenciesActiveCoverage();
+    if (!res.createdNoticeCode && res.activatedNotices === 0) {
+      setMatrixFeedback(
+        `All ${activeAgencies.length} active partner agencies are already covered by an ACTIVE burn notice.`
+      );
+      return;
+    }
+    const parts: string[] = [];
+    if (res.activatedNotices > 0) {
+      parts.push(
+        `activated ${res.activatedNotices} existing notice${res.activatedNotices === 1 ? '' : 's'}`
+      );
+    }
+    if (res.createdNoticeCode) {
+      parts.push(
+        `issued ${res.createdNoticeCode} covering ${res.coveredCount} uncovered agenc${res.coveredCount === 1 ? 'y' : 'ies'}`
+      );
+    }
+    setMatrixFeedback(`Coverage updated: ${parts.join(' and ')}.`);
+  };
 
   const trackingMatrix = useMemo(
     () => buildAgencyTrackingMatrix(agencies, agencyNotices, todayIso),
@@ -318,10 +407,22 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
     setFormRecipientIds(ids);
   };
 
+  const availableTags = useMemo(
+    () => collectAgencyNoticeTagCounts(agencyNotices, todayIso),
+    [agencyNotices, todayIso]
+  );
+
+  const toggleTagFilter = (tag: string) => {
+    setSelectedTags((prev) =>
+      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]
+    );
+  };
+
   const filteredNotices = useMemo(
     () =>
       filterAgencyBurnNotices(agencyNotices, {
         query: searchQuery,
+        tags: selectedTags,
         status: statusFilter,
         severity: severityFilter,
         agencyId: agencyFilter,
@@ -332,6 +433,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
     [
       agencyNotices,
       searchQuery,
+      selectedTags,
       statusFilter,
       severityFilter,
       agencyFilter,
@@ -370,6 +472,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
 
   const hasActiveFilters =
     searchQuery.trim() !== '' ||
+    selectedTags.length > 0 ||
     statusFilter !== 'all' ||
     severityFilter !== 'all' ||
     agencyFilter !== 'all' ||
@@ -378,6 +481,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
 
   const handleClearFilters = () => {
     setSearchQuery('');
+    setSelectedTags([]);
     setStatusFilter('all');
     setSeverityFilter('all');
     setAgencyFilter('all');
@@ -459,6 +563,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
       effectiveDate: formEffectiveDate,
       reviewDueDate: formReviewDueDate,
       linkedInternalNoticeCode: formLinkedInternalCode,
+      tags: parseAgencyNoticeTags(formTags),
       note: formInitialNote,
     };
 
@@ -482,6 +587,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
     setFormSummary('');
     setFormRequiredAction('');
     setFormLinkedInternalCode('');
+    setFormTags('');
     setFormInitialNote('');
     setFormEffectiveDate(getTodayIso());
     setFormReviewDueDate(getDefaultDueDate());
@@ -633,7 +739,30 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
               hold notices with per-agency delivery receipts and formatted PDF/Markdown packets.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+            {onActivateAllAgenciesAndNotices && (
+              <button
+                type="button"
+                onClick={handleActivateAllAgenciesAndNotices}
+                disabled={!hasInactiveAgencyState}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  hasInactiveAgencyState
+                    ? 'bg-red-700 text-white hover:bg-red-800'
+                    : 'border border-emerald-200 bg-emerald-50 text-emerald-800 cursor-default'
+                }`}
+              >
+                {hasInactiveAgencyState ? (
+                  <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {hasInactiveAgencyState
+                    ? `Activate All Notices & Agencies (${inactiveNoticeCount + inactiveAgencyCount})`
+                    : `All Active (${agencyNotices.length} / ${agencies.length})`}
+                </span>
+              </button>
+            )}
             {onSyncDefaultAgencies && (
               <button
                 type="button"
@@ -656,6 +785,25 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
             )}
           </div>
         </div>
+
+        {headerFeedback && (
+          <div
+            role="status"
+            className="mt-4 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800"
+          >
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {headerFeedback}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHeaderFeedback(null)}
+              className="text-[11px] font-medium underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -804,6 +952,31 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Export CSV</span>
                 </button>
+                {onEnsureAllAgenciesActiveCoverage && (
+                  <button
+                    type="button"
+                    disabled={uncoveredActiveAgencies.length === 0 && inactiveNoticeCount === 0}
+                    onClick={handleEnsureAllCoverage}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      uncoveredActiveAgencies.length > 0 || inactiveNoticeCount > 0
+                        ? 'bg-blue-700 text-white hover:bg-blue-800'
+                        : 'border border-emerald-200 bg-emerald-50 text-emerald-800 cursor-default'
+                    }`}
+                  >
+                    {uncoveredActiveAgencies.length > 0 || inactiveNoticeCount > 0 ? (
+                      <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {uncoveredActiveAgencies.length > 0
+                        ? `Activate All-Agency Coverage (${uncoveredActiveAgencies.length})`
+                        : inactiveNoticeCount > 0
+                          ? `Activate Pending Notices (${inactiveNoticeCount})`
+                          : `All ${activeAgencies.length} Covered`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={activeAgencies.length === 0}
@@ -910,21 +1083,21 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                 <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                     <tr>
-                      <th className="px-4 py-3">Agency</th>
-                      <th className="px-3 py-3">Jurisdiction</th>
-                      <th className="px-3 py-3">Health</th>
-                      <th className="px-3 py-3 text-center">Notices</th>
-                      <th className="whitespace-nowrap px-3 py-3 text-center">
+                      <th className="px-3.5 py-3">Agency</th>
+                      <th className="px-2.5 py-3">Jurisdiction</th>
+                      <th className="px-2.5 py-3">Health</th>
+                      <th className="px-2 py-3 text-center">Notices</th>
+                      <th className="whitespace-nowrap px-2.5 py-3 text-center">
                         P / S / A / E
                       </th>
-                      <th className="px-3 py-3">Ack Rate</th>
+                      <th className="px-2.5 py-3">Ack Rate</th>
                       <th className="px-3 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white">
                     {filteredMatrix.map((row) => (
                       <tr key={row.agency.id} className="hover:bg-slate-50/70">
-                        <td className="max-w-xs px-4 py-3">
+                        <td className="max-w-[215px] px-3.5 py-3">
                           <div className="flex items-center gap-2">
                             <span className="font-mono font-semibold text-slate-900">
                               {row.agency.acronym}
@@ -943,10 +1116,10 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                             {row.agency.name}
                           </div>
                         </td>
-                        <td className="px-3 py-3 text-[11px] text-slate-600">
+                        <td className="px-2.5 py-3 text-[11px] text-slate-600">
                           {formatJurisdictionLabel(row.agency.jurisdiction)}
                         </td>
-                        <td className="px-3 py-3">
+                        <td className="px-2.5 py-3">
                           <span
                             className={`inline-flex whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${getAgencyHealthTone(
                               row.health
@@ -1132,9 +1305,19 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                   aria-label="Search agency burn notices"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search ABN code, title, target, or agency..."
-                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                  placeholder="Search code, title, agency, action, or #tag..."
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2 top-2 rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </div>
               <select
                 aria-label="Filter by status"
@@ -1182,6 +1365,15 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
                   <input
                     type="checkbox"
+                    checked={statusFilter === 'ACTIVE'}
+                    onChange={(e) => setStatusFilter(e.target.checked ? 'ACTIVE' : 'all')}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-red-700"
+                  />
+                  <span>Active only</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
                     checked={onlyPendingReceipts}
                     onChange={(e) => setOnlyPendingReceipts(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
@@ -1202,6 +1394,54 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                 Showing {filteredNotices.length} of {agencyNotices.length} notices
               </span>
             </div>
+
+            {availableTags.length > 0 && (
+              <div className="border-t border-slate-100 pt-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                    <Tag className="h-3 w-3" aria-hidden="true" />
+                    <span>Tags:</span>
+                  </span>
+                  {availableTags.map(({ tag, label, count, isPriority }) => {
+                    const active = selectedTags.includes(tag);
+                    const tone = active
+                      ? isPriority
+                        ? 'border-red-700 bg-red-700 text-white'
+                        : 'border-blue-700 bg-blue-700 text-white'
+                      : isPriority
+                        ? 'border-red-200 bg-red-50/70 text-red-800 hover:border-red-300 hover:bg-red-100/80'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100';
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleTagFilter(tag)}
+                        className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${tone}`}
+                      >
+                        <span>#{label}</span>
+                        <span
+                          className={`font-mono text-[10px] tabular-nums ${
+                            active ? 'text-white/85' : 'text-slate-500'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {selectedTags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTags([])}
+                      className="ml-1 text-[11px] font-medium text-slate-500 underline hover:text-slate-800"
+                    >
+                      Clear tags
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {trackerError && (
@@ -1251,13 +1491,24 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
               <p className="mt-1 text-xs text-slate-500">
                 Adjust filters or build a new multi-agency advisory packet.
               </p>
-              <button
-                type="button"
-                onClick={() => setSubView('builder')}
-                className="mt-4 rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800"
-              >
-                Build Agency Notice
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={handleClearFilters}
+                    className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+                  >
+                    Reset filters
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSubView('builder')}
+                  className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800"
+                >
+                  Build Agency Notice
+                </button>
+              </div>
             </div>
           ) : (
             <div className="space-y-4">
@@ -1325,6 +1576,29 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                           <span className="font-mono tabular-nums text-slate-500">
                             Effective {notice.effectiveDate} · Due {notice.reviewDueDate}
                           </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {deriveAgencyNoticeTags(notice, todayIso).map((tag) => {
+                            const active = selectedTags.includes(tag);
+                            const priority = isPriorityAgencyNoticeTag(tag);
+                            const tone = active
+                              ? priority
+                                ? 'border-red-700 bg-red-700 text-white'
+                                : 'border-blue-700 bg-blue-700 text-white'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-blue-300 hover:text-blue-800';
+                            return (
+                              <button
+                                key={tag}
+                                type="button"
+                                aria-pressed={active}
+                                title={`Filter notices tagged #${formatAgencyNoticeTagLabel(tag)}`}
+                                onClick={() => toggleTagFilter(tag)}
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${tone}`}
+                              >
+                                #{formatAgencyNoticeTagLabel(tag)}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
@@ -1934,7 +2208,7 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <label htmlFor="abn-linked" className="block text-xs font-medium text-slate-700">
                   Linked Internal Notice (Optional)
@@ -1946,6 +2220,19 @@ export const AgencyBurnNoticeView: React.FC<AgencyBurnNoticeViewProps> = ({
                   onChange={(e) => setFormLinkedInternalCode(e.target.value)}
                   placeholder="e.g., BN-2026-001"
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="abn-tags" className="block text-xs font-medium text-slate-700">
+                  Compliance Tags (Optional)
+                </label>
+                <input
+                  id="abn-tags"
+                  type="text"
+                  value={formTags}
+                  onChange={(e) => setFormTags(e.target.value)}
+                  placeholder="e.g., pub-4557, cjis, audit"
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
                 />
               </div>
               <div className="space-y-1.5">

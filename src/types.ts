@@ -772,5 +772,6 @@ export interface AgencyBurnNoticeRecord {
   updatedAtIso: string;
   integrityHash: string;
   linkedInternalNoticeCode?: string;
+  tags?: string[];
   timeline: BurnNoticeTimelineEvent[];
 }

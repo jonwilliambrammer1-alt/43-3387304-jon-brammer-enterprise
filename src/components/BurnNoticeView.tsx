@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   UserCheck,
   UserPlus,
+  Zap,
 } from 'lucide-react';
 import {
   BurnNoticeIssuer,
@@ -68,6 +69,7 @@ interface BurnNoticeViewProps {
   onAddIssuer: (issuer: BurnNoticeIssuer) => void;
   onUpdateIssuerStatus: (issuerId: string, status: BurnNoticeIssuerStatus) => void;
   onBriefCore: (prompt: string) => void;
+  onActivateAllNotices?: () => { activatedNotices: number; activatedIssuers: number };
   onResetDemoData?: () => void;
 }
 
@@ -143,6 +145,7 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
   onAddIssuer,
   onUpdateIssuerStatus,
   onBriefCore,
+  onActivateAllNotices,
   onResetDemoData,
 }) => {
   const [subView, setSubView] = useState<BurnNoticeSubView>(
@@ -165,6 +168,7 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
   const [draftNoteByNotice, setDraftNoteByNotice] = useState<Record<string, string>>({});
   const [copiedNoticeId, setCopiedNoticeId] = useState<string | null>(null);
   const [trackerFeedback, setTrackerFeedback] = useState<string | null>(null);
+  const [headerFeedback, setHeaderFeedback] = useState<string | null>(null);
 
   // Noticeer / Issuer form state
   const activeIssuers = useMemo(
@@ -236,6 +240,35 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
     () => computeBurnNoticeMetrics(notices, issuers, todayIso),
     [notices, issuers, todayIso]
   );
+
+  const inactiveNoticeCount = useMemo(
+    () => notices.filter((n) => n.status !== 'ACTIVE').length,
+    [notices]
+  );
+  const inactiveIssuerCount = useMemo(
+    () => issuers.filter((iss) => iss.status !== 'ACTIVE').length,
+    [issuers]
+  );
+  const hasInactiveRecords = inactiveNoticeCount > 0 || inactiveIssuerCount > 0;
+
+  const handleActivateAll = () => {
+    if (!onActivateAllNotices) return;
+    const res = onActivateAllNotices();
+    if (res.activatedNotices === 0 && res.activatedIssuers === 0) {
+      setHeaderFeedback('All burn notices and authorized issuers are already ACTIVE.');
+      return;
+    }
+    const parts: string[] = [];
+    if (res.activatedNotices > 0) {
+      parts.push(
+        `${res.activatedNotices} burn notice${res.activatedNotices === 1 ? '' : 's'}`
+      );
+    }
+    if (res.activatedIssuers > 0) {
+      parts.push(`${res.activatedIssuers} issuer${res.activatedIssuers === 1 ? '' : 's'}`);
+    }
+    setHeaderFeedback(`Activated ${parts.join(' and ')}.`);
+  };
 
   const filteredNotices = useMemo(
     () =>
@@ -471,8 +504,8 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
     <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-6">
       {/* Header & Unclassified Boundary */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1.5">
+        <div className="flex flex-wrap items-start justify-between gap-4 lg:flex-nowrap">
+          <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex items-center gap-2 text-xs font-medium text-blue-700">
               <ShieldAlert className="h-4 w-4" aria-hidden="true" />
               <span>Revocation &amp; Untrusted-Source Ledger</span>
@@ -480,23 +513,67 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
             <h2 className="font-display text-xl font-semibold text-slate-900">
               Burn Noticeer, Issuer &amp; Tracker
             </h2>
-            <p className="max-w-2xl text-xs leading-relaxed text-slate-600">
+            <p className="max-w-xl text-xs leading-relaxed text-slate-600">
               Issue, authorize, and track institutional revocation, quarantine, and
               superseded-record advisories formatted with FCC plain-language alerting
               structure.
             </p>
           </div>
-          {onResetDemoData && (
+          <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+            {onActivateAllNotices && (
+              <button
+                type="button"
+                onClick={handleActivateAll}
+                disabled={!hasInactiveRecords}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  hasInactiveRecords
+                    ? 'bg-red-700 text-white hover:bg-red-800'
+                    : 'border border-emerald-200 bg-emerald-50 text-emerald-800 cursor-default'
+                }`}
+              >
+                {hasInactiveRecords ? (
+                  <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {hasInactiveRecords
+                    ? `Activate All Burn Notices (${inactiveNoticeCount + inactiveIssuerCount})`
+                    : `All Active (${notices.length})`}
+                </span>
+              </button>
+            )}
+            {onResetDemoData && (
+              <button
+                type="button"
+                onClick={onResetDemoData}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Restore Seed Advisories</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {headerFeedback && (
+          <div
+            role="status"
+            className="mt-4 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800"
+          >
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {headerFeedback}
+            </span>
             <button
               type="button"
-              onClick={onResetDemoData}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+              onClick={() => setHeaderFeedback(null)}
+              className="text-[11px] font-medium underline shrink-0"
             >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Restore Seed Advisories</span>
+              Dismiss
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -722,6 +799,16 @@ export const BurnNoticeView: React.FC<BurnNoticeViewProps> = ({
                     ))}
                   </select>
                 </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={statusFilter === 'ACTIVE'}
+                    onChange={(e) => setStatusFilter(e.target.checked ? 'ACTIVE' : 'all')}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-red-700 focus:ring-red-600"
+                  />
+                  <span>Active only</span>
+                </label>
 
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
                   <input

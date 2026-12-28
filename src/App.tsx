@@ -64,8 +64,16 @@ import { NeuralCommView } from './components/NeuralCommView';
 import { TaxExtensionsView } from './components/TaxExtensionsView';
 import { BurnNoticePrefill, BurnNoticeView } from './components/BurnNoticeView';
 import { AgencyBurnNoticeView } from './components/AgencyBurnNoticeView';
-import { INITIAL_BURN_ISSUERS, INITIAL_BURN_NOTICES } from './utils/burnNotice';
 import {
+  activateAllBurnIssuers,
+  activateAllBurnNotices,
+  INITIAL_BURN_ISSUERS,
+  INITIAL_BURN_NOTICES,
+} from './utils/burnNotice';
+import {
+  activateAllAgencyBurnNotices,
+  activateAllAgencyPartners,
+  ensureAllAgenciesActiveNotice,
   INITIAL_AGENCY_BURN_NOTICES,
   INITIAL_AGENCY_PARTNERS,
   mergeMissingDefaultAgencies,
@@ -1473,7 +1481,7 @@ export default function App() {
         {activeTab === 'compliance' && (
           <div>
             <div className="border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
-              <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-1">
+              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-start gap-1 lg:justify-center">
                 {(
                   [
                     { id: 'dossier', label: ui.subDossier },
@@ -1481,8 +1489,14 @@ export default function App() {
                     { id: 'extensions', label: ui.subExtensions },
                     { id: 'drafts', label: ui.subDrafts },
                     { id: 'neural', label: ui.subNeuralComm },
-                    { id: 'burn-notices', label: ui.subBurnNotice },
-                    { id: 'agency-burn-notices', label: ui.subAgencyBurnNotice },
+                    {
+                      id: 'burn-notices',
+                      label: `${ui.subBurnNotice} (${burnNotices.filter((n) => n.status === 'ACTIVE').length}/${burnNotices.length})`,
+                    },
+                    {
+                      id: 'agency-burn-notices',
+                      label: `${ui.subAgencyBurnNotice} (${agencyBurnNotices.filter((n) => n.status === 'ACTIVE').length}/${agencyBurnNotices.length})`,
+                    },
                     { id: 'github', label: ui.subGitHub },
                     { id: 'blueprint', label: ui.subBlueprint },
                   ] as const
@@ -1491,7 +1505,7 @@ export default function App() {
                     key={sub.id}
                     type="button"
                     onClick={() => setComplianceSubTab(sub.id)}
-                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       complianceSubTab === sub.id
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -1633,6 +1647,19 @@ export default function App() {
                   )
                 }
                 onBriefCore={(prompt) => handleExecuteCommand(prompt)}
+                onActivateAllNotices={() => {
+                  const actor = neuralVerification
+                    ? `${neuralVerification.verifiedLabel} (${neuralVerification.mode})`
+                    : 'Office of the Executive Director (EIN 43-3387304)';
+                  const nextNotices = activateAllBurnNotices(burnNotices, actor);
+                  const nextIssuers = activateAllBurnIssuers(burnIssuers);
+                  if (nextNotices.activatedCount > 0) setBurnNotices(nextNotices.next);
+                  if (nextIssuers.activatedCount > 0) setBurnIssuers(nextIssuers.next);
+                  return {
+                    activatedNotices: nextNotices.activatedCount,
+                    activatedIssuers: nextIssuers.activatedCount,
+                  };
+                }}
                 onResetDemoData={() => {
                   setBurnNotices(INITIAL_BURN_NOTICES);
                   setBurnIssuers(INITIAL_BURN_ISSUERS);
@@ -1677,6 +1704,54 @@ export default function App() {
                   const res = mergeMissingDefaultAgencies(agencyPartners);
                   if (res.addedCount > 0) setAgencyPartners(res.next);
                   return res.addedCount;
+                }}
+                onActivateAllAgenciesAndNotices={() => {
+                  const actor = neuralVerification
+                    ? `${neuralVerification.verifiedLabel} (${neuralVerification.mode})`
+                    : 'Office of the Executive Director (EIN 43-3387304)';
+                  const nextAgencies = activateAllAgencyPartners(agencyPartners);
+                  const nextNotices = activateAllAgencyBurnNotices(agencyBurnNotices, actor);
+                  if (nextAgencies.addedCount > 0 || nextAgencies.reactivatedCount > 0) {
+                    setAgencyPartners(nextAgencies.next);
+                  }
+                  if (nextNotices.activatedCount > 0) {
+                    setAgencyBurnNotices(nextNotices.next);
+                  }
+                  return {
+                    activatedNotices: nextNotices.activatedCount,
+                    addedAgencies: nextAgencies.addedCount,
+                    reactivatedAgencies: nextAgencies.reactivatedCount,
+                  };
+                }}
+                onEnsureAllAgenciesActiveCoverage={() => {
+                  const actor = neuralVerification
+                    ? `${neuralVerification.verifiedLabel} (${neuralVerification.mode})`
+                    : 'Office of the Executive Director (EIN 43-3387304)';
+                  const nextAgencies = activateAllAgencyPartners(agencyPartners);
+                  const nextIssuers = activateAllBurnIssuers(burnIssuers);
+                  const activeIssuer =
+                    nextIssuers.next.find((iss) => iss.status === 'ACTIVE') ??
+                    INITIAL_BURN_ISSUERS[0];
+                  const coverage = ensureAllAgenciesActiveNotice(
+                    agencyBurnNotices,
+                    nextAgencies.next,
+                    activeIssuer,
+                    actor
+                  );
+                  if (nextAgencies.addedCount > 0 || nextAgencies.reactivatedCount > 0) {
+                    setAgencyPartners(nextAgencies.next);
+                  }
+                  if (nextIssuers.activatedCount > 0) {
+                    setBurnIssuers(nextIssuers.next);
+                  }
+                  if (coverage.activatedNoticeCount > 0 || coverage.createdNotice) {
+                    setAgencyBurnNotices(coverage.nextNotices);
+                  }
+                  return {
+                    createdNoticeCode: coverage.createdNotice?.noticeCode ?? null,
+                    activatedNotices: coverage.activatedNoticeCount,
+                    coveredCount: coverage.uncoveredCount,
+                  };
                 }}
                 onResetSeedData={() => {
                   setAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES);

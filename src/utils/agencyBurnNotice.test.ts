@@ -2,21 +2,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PDFDocument } from 'pdf-lib';
 import {
+  activateAllAgencyBurnNotices,
+  activateAllAgencyPartners,
   buildAgencyTrackingMatrix,
+  collectAgencyNoticeTagCounts,
   computeAgencyBurnNoticeMetrics,
   createAgencyBurnNotice,
   createAgencyPartner,
   crossLogToInternalBurnNotice,
+  deriveAgencyNoticeTags,
+  ensureAllAgenciesActiveNotice,
   filterAgencyBurnNotices,
   formatAgencyBurnNoticeMarkdown,
   formatAllAgencyTrackerCsv,
   generateAgencyBurnNoticePdf,
   generateNextAgencyNoticeCode,
+  getUncoveredActiveAgencies,
   INITIAL_AGENCY_BURN_NOTICES,
   INITIAL_AGENCY_PARTNERS,
   isAgencyNoticeOverdue,
   markAllReceiptsSent,
   mergeMissingDefaultAgencies,
+  normalizeAgencyNoticeTag,
+  parseAgencyNoticeTags,
   transitionAgencyNoticeStatus,
   updateAgencyReceiptStatus,
   validateAgencyBurnNoticeInput,
@@ -293,3 +301,144 @@ test('Markdown and PDF bulletin exports succeed with complete partner receipt le
   const parsed = await PDFDocument.load(pdfResult.pdfBytes);
   assert.equal(parsed.getPageCount(), pdfResult.pageCount);
 });
+
+test('activateAllAgencyBurnNotices, activateAllAgencyPartners, and ensureAllAgenciesActiveNotice cover all active agencies idempotently', () => {
+  const pausedSubset = INITIAL_AGENCY_PARTNERS.slice(0, 5).map((ag, idx) =>
+    idx === 0 ? { ...ag, status: 'PAUSED' as const } : idx === 1 ? { ...ag, status: 'OFFBOARDED' as const } : ag
+  );
+  const activatedPartners = activateAllAgencyPartners(pausedSubset);
+  assert.equal(activatedPartners.addedCount, INITIAL_AGENCY_PARTNERS.length - 5);
+  assert.equal(activatedPartners.reactivatedCount, 2);
+  assert.ok(activatedPartners.next.every((ag) => ag.status === 'ACTIVE'));
+
+  const mixedNotices = INITIAL_AGENCY_BURN_NOTICES.map((n, idx) =>
+    idx === 0 ? { ...n, status: 'CONTAINED' as const } : n
+  );
+  const activatedNotices = activateAllAgencyBurnNotices(
+    mixedNotices,
+    'Executive Director',
+    '2026-12-28T12:00:00.000Z'
+  );
+  assert.equal(activatedNotices.activatedCount, 1);
+  assert.ok(activatedNotices.next.every((n) => n.status === 'ACTIVE'));
+  assert.equal(activatedNotices.next[0].timeline[0].action, 'STATUS_CHANGED');
+
+  const uncoveredBefore = getUncoveredActiveAgencies(activatedPartners.next, mixedNotices);
+  assert.equal(uncoveredBefore.length, INITIAL_AGENCY_PARTNERS.length - 3);
+
+  const coverage = ensureAllAgenciesActiveNotice(
+    mixedNotices,
+    activatedPartners.next,
+    INITIAL_BURN_ISSUERS[0],
+    'Executive Director',
+    '2026-12-28T12:05:00.000Z'
+  );
+  assert.equal(coverage.activatedNoticeCount, 1);
+  assert.ok(coverage.createdNotice);
+  assert.equal(coverage.createdNotice?.noticeCode, 'ABN-2026-003');
+  assert.equal(coverage.createdNotice?.status, 'ACTIVE');
+  assert.equal(coverage.uncoveredCount, INITIAL_AGENCY_PARTNERS.length - 5);
+  assert.equal(getUncoveredActiveAgencies(activatedPartners.next, coverage.nextNotices).length, 0);
+
+  const secondCoverage = ensureAllAgenciesActiveNotice(
+    coverage.nextNotices,
+    activatedPartners.next,
+    INITIAL_BURN_ISSUERS[0],
+    'Executive Director',
+    '2026-12-28T12:10:00.000Z'
+  );
+  assert.equal(secondCoverage.createdNotice, null);
+  assert.equal(secondCoverage.activatedNoticeCount, 0);
+  assert.equal(secondCoverage.uncoveredCount, 0);
+});
+
+test('tag helpers normalize, derive, prioritize, and persist custom compliance tags', () => {
+  assert.equal(normalizeAgencyNoticeTag(' #Pub 4557_Audit! '), 'pub-4557-audit');
+  assert.deepEqual(
+    parseAgencyNoticeTags('#CJIS, pub 4557; cjis, , Grant Review, #audit_2026'),
+    ['cjis', 'pub-4557', 'grant-review', 'audit-2026']
+  );
+
+  const firstTags = deriveAgencyNoticeTags(INITIAL_AGENCY_BURN_NOTICES[0], '2026-12-28');
+  assert.ok(firstTags.includes('high'));
+  assert.ok(firstTags.includes('credential'));
+  assert.ok(firstTags.includes('edovo'));
+  assert.ok(firstTags.includes('grant-packet'));
+  assert.ok(firstTags.includes('linked-bn'));
+
+  const secondTagsOverdue = deriveAgencyNoticeTags(INITIAL_AGENCY_BURN_NOTICES[1], '2027-01-20');
+  assert.ok(secondTagsOverdue.includes('critical'));
+  assert.ok(secondTagsOverdue.includes('overdue'));
+  assert.ok(secondTagsOverdue.includes('pub-4557'));
+  assert.ok(secondTagsOverdue.includes('cjis'));
+  assert.ok(secondTagsOverdue.includes('ai-boundary'));
+
+  const counts = collectAgencyNoticeTagCounts(INITIAL_AGENCY_BURN_NOTICES, '2027-01-20');
+  assert.ok(counts.length > 0);
+  // Priority tags appear before non-priority tags
+  assert.equal(counts[0].isPriority, true);
+  assert.equal(counts.find((c) => c.tag === 'linked-bn')?.count, 2);
+
+  const customNotice = createAgencyBurnNotice(
+    {
+      title: 'Verify Audit Seal on Export Packet',
+      severity: 'ADVISORY',
+      targetType: 'document',
+      targetRef: 'AUDIT-SEAL-2026',
+      reason: 'superseded',
+      issuerId: INITIAL_BURN_ISSUERS[0].id,
+      recipientAgencyIds: [INITIAL_AGENCY_PARTNERS[0].id],
+      distributionChannel: 'Plain-Language Signed Bulletin (Markdown/PDF)',
+      summary: 'Use the updated audit seal packet when sharing compliance records.',
+      requiredAction: 'Replace archived seal file before external submission.',
+      effectiveDate: '2026-12-28',
+      reviewDueDate: '2027-02-01',
+      tags: ['#Custom Seal', 'q1_audit', 'custom-seal'],
+    },
+    INITIAL_BURN_ISSUERS[0],
+    INITIAL_AGENCY_PARTNERS,
+    INITIAL_AGENCY_BURN_NOTICES,
+    '2026-12-28T16:00:00.000Z'
+  );
+  assert.deepEqual(customNotice.tags, ['custom-seal', 'q1-audit']);
+  const md = formatAgencyBurnNoticeMarkdown(customNotice, INITIAL_BURN_ISSUERS[0]);
+  assert.match(md, /Compliance Tags:.*#custom-seal.*#q1-audit/);
+});
+
+test('filterAgencyBurnNotices supports multi-token keyword search and multi-tag narrowing', () => {
+  // Multi-token across title/targetRef/channel/action
+  const byPubCjis = filterAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES, {
+    query: 'pub 4557 cjis',
+  });
+  assert.equal(byPubCjis.length, 1);
+  assert.equal(byPubCjis[0].noticeCode, 'ABN-2026-002');
+
+  // Matches requiredAction field not previously searched
+  const byAction = filterAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES, {
+    query: 'cypherworx scoring',
+  });
+  assert.equal(byAction.length, 1);
+  assert.equal(byAction[0].noticeCode, 'ABN-2026-001');
+
+  // Matches linked internal notice code and #tag syntax
+  const byHashTag = filterAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES, {
+    query: '#bn-2026-002 #critical',
+  });
+  assert.equal(byHashTag.length, 1);
+  assert.equal(byHashTag[0].noticeCode, 'ABN-2026-002');
+
+  // Matches multi-tag AND selection
+  const byTags = filterAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES, {
+    tags: ['linked-bn', 'edovo'],
+  });
+  assert.equal(byTags.length, 1);
+  assert.equal(byTags[0].noticeCode, 'ABN-2026-001');
+
+  // Combining contradictory tag + keyword isolates zero notices
+  const none = filterAgencyBurnNotices(INITIAL_AGENCY_BURN_NOTICES, {
+    query: 'edovo',
+    tags: ['critical'],
+  });
+  assert.equal(none.length, 0);
+});
+

@@ -625,3 +625,41 @@ export function getBurnStatusTone(status: BurnNoticeStatus): string {
   }
   return 'border-slate-200 bg-slate-50 text-slate-600';
 }
+
+export function activateAllBurnNotices(
+  notices: BurnNoticeRecord[],
+  actor: string,
+  nowIso = new Date().toISOString()
+): { next: BurnNoticeRecord[]; activatedCount: number } {
+  const cleanActor = actor.trim() || 'Authorized Officer';
+  let activatedCount = 0;
+
+  const next = notices.map((notice) => {
+    if (notice.status === 'ACTIVE') return notice;
+    activatedCount++;
+    return transitionBurnNoticeStatus(
+      notice,
+      'ACTIVE',
+      cleanActor,
+      'Batch activation: restored to ACTIVE status via Activate All Burn Notices.',
+      nowIso
+    );
+  });
+
+  return { next: activatedCount > 0 ? next : notices, activatedCount };
+}
+
+export function activateAllBurnIssuers(
+  issuers: BurnNoticeIssuer[]
+): { next: BurnNoticeIssuer[]; activatedCount: number } {
+  let activatedCount = 0;
+
+  const next = issuers.map((issuer) => {
+    if (issuer.status === 'ACTIVE') return issuer;
+    activatedCount++;
+    return { ...issuer, status: 'ACTIVE' as const };
+  });
+
+  return { next: activatedCount > 0 ? next : issuers, activatedCount };
+}
+

@@ -539,11 +539,13 @@ export interface CreateAgencyBurnNoticeInput {
   effectiveDate: string;
   reviewDueDate: string;
   linkedInternalNoticeCode?: string;
+  tags?: string[];
   note?: string;
 }
 
 export interface AgencyBurnNoticeFilters {
   query?: string;
+  tags?: string[];
   status?: BurnNoticeStatus | 'all';
   severity?: BurnNoticeSeverity | 'all';
   agencyId?: string | 'all';
@@ -708,6 +710,10 @@ export function createAgencyBurnNotice(
   );
   const id = `abn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
+  const normalizedTags = Array.from(
+    new Set((input.tags ?? []).map(normalizeAgencyNoticeTag).filter(Boolean))
+  ).slice(0, 12);
+
   return {
     id,
     noticeCode,
@@ -732,6 +738,7 @@ export function createAgencyBurnNotice(
     updatedAtIso: nowIso,
     integrityHash,
     linkedInternalNoticeCode: input.linkedInternalNoticeCode?.trim() || undefined,
+    tags: normalizedTags.length > 0 ? normalizedTags : undefined,
     timeline: [
       {
         id: `evt-${id}-issued`,
@@ -869,12 +876,168 @@ export function isAgencyNoticeOverdue(
   return Boolean(notice.reviewDueDate) && notice.reviewDueDate < todayIso;
 }
 
+const TAG_LABEL_OVERRIDES: Record<string, string> = {
+  critical: 'Critical',
+  high: 'High Priority',
+  overdue: 'Overdue',
+  compromised: 'Compromised',
+  spoofed: 'Spoofed',
+  unverified: 'Unverified',
+  superseded: 'Superseded',
+  revoked: 'Revoked',
+  credential: 'Credential',
+  'external-source': 'External Source',
+  dispatch: 'Dispatch',
+  'pub-4557': 'Pub 4557',
+  cjis: 'CJIS',
+  'tax-compliance': 'Tax Compliance',
+  'ai-boundary': 'AI Boundary',
+  'grant-packet': 'Grant Packet',
+  edovo: 'Edovo',
+  'ics-205': 'ICS-205',
+  govcomm: 'GovComm',
+  'linked-bn': 'Linked BN',
+  irs: 'IRS',
+  tdcj: 'TDCJ',
+  fema: 'FEMA',
+  doj: 'DOJ',
+};
+
+const PRIORITY_TAG_ORDER = new Set(['critical', 'overdue', 'compromised', 'spoofed', 'high']);
+
+export function normalizeAgencyNoticeTag(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, '')
+    .replace(/[\s_]+/g, '-')
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+}
+
+export function parseAgencyNoticeTags(raw: string): string[] {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const clean = normalizeAgencyNoticeTag(part);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    tags.push(clean);
+    if (tags.length >= 12) break;
+  }
+  return tags;
+}
+
+export function formatAgencyNoticeTagLabel(tag: string): string {
+  const normalized = normalizeAgencyNoticeTag(tag);
+  if (!normalized) return '';
+  if (TAG_LABEL_OVERRIDES[normalized]) return TAG_LABEL_OVERRIDES[normalized];
+  return normalized
+    .split('-')
+    .map((segment) => {
+      if (segment.length <= 3 && /^(bn|abn|ai|id|irs|doj|fema|cisa|dps|cjis|ein|pii)$/i.test(segment)) {
+        return segment.toUpperCase();
+      }
+      return segment.charAt(0).toUpperCase() + segment.slice(1);
+    })
+    .join(' ');
+}
+
+export function isPriorityAgencyNoticeTag(tag: string): boolean {
+  return PRIORITY_TAG_ORDER.has(normalizeAgencyNoticeTag(tag));
+}
+
+export function deriveAgencyNoticeTags(
+  notice: AgencyBurnNoticeRecord,
+  todayIso = new Date().toISOString().slice(0, 10)
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const add = (value: string) => {
+    const clean = normalizeAgencyNoticeTag(value);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    result.push(clean);
+  };
+
+  if (notice.severity === 'CRITICAL') add('critical');
+  else if (notice.severity === 'HIGH') add('high');
+  if (isAgencyNoticeOverdue(notice, todayIso)) add('overdue');
+
+  if (notice.reason === 'compromised') add('compromised');
+  else if (notice.reason === 'spoofed') add('spoofed');
+  else if (notice.reason === 'unverified-source') add('unverified');
+  else if (notice.reason === 'superseded') add('superseded');
+  else if (notice.reason === 'revoked') add('revoked');
+
+  if (notice.targetType === 'credential') add('credential');
+  else if (notice.targetType === 'dispatch') add('dispatch');
+
+  const haystack = [
+    notice.title,
+    notice.targetRef,
+    notice.summary,
+    notice.requiredAction,
+    notice.distributionChannel,
+  ].join(' ');
+
+  if (/\bpub[\s-]?4557\b/i.test(haystack)) add('pub-4557');
+  if (/\bcji[s]?\b/i.test(haystack)) add('cjis');
+  if (/\btaxpayer|\birs\b|\b501\(c\)|\bein\b/i.test(haystack)) add('tax-compliance');
+  if (/\bai\s+(?:endpoint|tool|model)|\bpublic commercial ai/i.test(haystack)) add('ai-boundary');
+  if (/\bgrant\b/i.test(haystack)) add('grant-packet');
+  if (/\bedovo\b/i.test(haystack)) add('edovo');
+  if (/\bics[\s-]?205\b/i.test(haystack)) add('ics-205');
+  if (/\bgovcomm\b/i.test(haystack)) add('govcomm');
+  if (notice.linkedInternalNoticeCode?.trim()) add('linked-bn');
+
+  for (const custom of notice.tags ?? []) {
+    add(custom);
+  }
+
+  return result;
+}
+
+export function collectAgencyNoticeTagCounts(
+  notices: AgencyBurnNoticeRecord[],
+  todayIso = new Date().toISOString().slice(0, 10)
+): Array<{ tag: string; label: string; count: number; isPriority: boolean }> {
+  const counts = new Map<string, number>();
+  for (const notice of notices) {
+    for (const tag of deriveAgencyNoticeTags(notice, todayIso)) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .map(([tag, count]) => ({
+      tag,
+      label: formatAgencyNoticeTagLabel(tag),
+      count,
+      isPriority: isPriorityAgencyNoticeTag(tag),
+    }))
+    .sort((a, b) => {
+      if (a.isPriority !== b.isPriority) return a.isPriority ? -1 : 1;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.label.localeCompare(b.label);
+    });
+}
+
 export function filterAgencyBurnNotices(
   notices: AgencyBurnNoticeRecord[],
   filters: AgencyBurnNoticeFilters
 ): AgencyBurnNoticeRecord[] {
-  const q = (filters.query ?? '').trim().toLowerCase();
   const todayIso = filters.todayIso ?? new Date().toISOString().slice(0, 10);
+  const tokens = (filters.query ?? '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/^#+/, ''))
+    .filter(Boolean);
+  const selectedTags = Array.from(
+    new Set((filters.tags ?? []).map(normalizeAgencyNoticeTag).filter(Boolean))
+  );
 
   return notices.filter((notice) => {
     if (filters.status && filters.status !== 'all' && notice.status !== filters.status) {
@@ -899,19 +1062,44 @@ export function filterAgencyBurnNotices(
     if (filters.onlyOverdue && !isAgencyNoticeOverdue(notice, todayIso)) {
       return false;
     }
-    if (!q) return true;
-    return (
-      notice.noticeCode.toLowerCase().includes(q) ||
-      notice.title.toLowerCase().includes(q) ||
-      notice.targetRef.toLowerCase().includes(q) ||
-      notice.summary.toLowerCase().includes(q) ||
-      notice.issuerName.toLowerCase().includes(q) ||
-      notice.receipts.some(
-        (r) =>
-          r.agencyName.toLowerCase().includes(q) ||
-          r.agencyAcronym.toLowerCase().includes(q)
-      )
-    );
+
+    const needsTags = selectedTags.length > 0 || tokens.length > 0;
+    const noticeTags = needsTags ? deriveAgencyNoticeTags(notice, todayIso) : [];
+
+    if (selectedTags.length > 0 && !selectedTags.every((t) => noticeTags.includes(t))) {
+      return false;
+    }
+
+    if (tokens.length === 0) return true;
+
+    const reasonLabel =
+      BURN_NOTICE_REASON_OPTIONS.find((r) => r.value === notice.reason)?.label ?? notice.reason;
+    const targetLabel =
+      BURN_NOTICE_TARGET_OPTIONS.find((t) => t.value === notice.targetType)?.label ??
+      notice.targetType;
+    const searchable = [
+      notice.noticeCode,
+      notice.title,
+      notice.targetRef,
+      notice.targetType,
+      targetLabel,
+      notice.reason,
+      reasonLabel,
+      notice.severity,
+      notice.status,
+      notice.summary,
+      notice.requiredAction,
+      notice.issuerName,
+      notice.issuerUnit,
+      notice.distributionChannel,
+      notice.linkedInternalNoticeCode ?? '',
+      ...notice.receipts.flatMap((r) => [r.agencyName, r.agencyAcronym, r.liaisonNote]),
+      ...noticeTags.flatMap((tag) => [tag, formatAgencyNoticeTagLabel(tag)]),
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    return tokens.every((token) => searchable.includes(token));
   });
 }
 
@@ -1027,6 +1215,9 @@ export function formatAgencyBurnNoticeMarkdown(
     `- **Integrity Digest:** \`${notice.integrityHash}\``,
     ...(notice.linkedInternalNoticeCode
       ? [`- **Linked Internal Notice:** \`${notice.linkedInternalNoticeCode}\``]
+      : []),
+    ...(notice.tags && notice.tags.length > 0
+      ? [`- **Compliance Tags:** ${notice.tags.map((t) => `\`#${t}\``).join(', ')}`]
       : []),
     '',
     ...notice.timeline.map(
@@ -1442,4 +1633,124 @@ export function formatAllAgencyTrackerCsv(rows: AgencyTrackingRow[]): string {
 
   return lines.join('\n');
 }
+
+export function activateAllAgencyBurnNotices(
+  notices: AgencyBurnNoticeRecord[],
+  actor: string,
+  nowIso = new Date().toISOString()
+): { next: AgencyBurnNoticeRecord[]; activatedCount: number } {
+  const cleanActor = actor.trim() || 'Authorized Officer';
+  let activatedCount = 0;
+
+  const next = notices.map((notice) => {
+    if (notice.status === 'ACTIVE') return notice;
+    activatedCount++;
+    return transitionAgencyNoticeStatus(
+      notice,
+      'ACTIVE',
+      cleanActor,
+      'Batch activation: restored to ACTIVE status via Activate All Agency Burn Notices.',
+      nowIso
+    );
+  });
+
+  return { next: activatedCount > 0 ? next : notices, activatedCount };
+}
+
+export function activateAllAgencyPartners(
+  agencies: AgencyPartner[],
+  defaults: AgencyPartner[] = INITIAL_AGENCY_PARTNERS
+): { next: AgencyPartner[]; addedCount: number; reactivatedCount: number } {
+  const merged = mergeMissingDefaultAgencies(agencies, defaults);
+  let reactivatedCount = 0;
+
+  const next = merged.next.map((agency) => {
+    if (agency.status === 'ACTIVE') return agency;
+    reactivatedCount++;
+    return { ...agency, status: 'ACTIVE' as const };
+  });
+
+  return {
+    next: reactivatedCount > 0 ? next : merged.next,
+    addedCount: merged.addedCount,
+    reactivatedCount,
+  };
+}
+
+export function getUncoveredActiveAgencies(
+  agencies: AgencyPartner[],
+  notices: AgencyBurnNoticeRecord[]
+): AgencyPartner[] {
+  const coveredIds = new Set<string>();
+  for (const notice of notices) {
+    if (notice.status === 'ACTIVE') {
+      for (const agencyId of notice.recipientAgencyIds) {
+        coveredIds.add(agencyId);
+      }
+    }
+  }
+  return agencies.filter((agency) => agency.status === 'ACTIVE' && !coveredIds.has(agency.id));
+}
+
+export function ensureAllAgenciesActiveNotice(
+  notices: AgencyBurnNoticeRecord[],
+  agencies: AgencyPartner[],
+  issuer: BurnNoticeIssuer,
+  actor: string,
+  nowIso = new Date().toISOString()
+): {
+  nextNotices: AgencyBurnNoticeRecord[];
+  createdNotice: AgencyBurnNoticeRecord | null;
+  activatedNoticeCount: number;
+  uncoveredCount: number;
+} {
+  const activated = activateAllAgencyBurnNotices(notices, actor, nowIso);
+  const uncovered = getUncoveredActiveAgencies(agencies, activated.next);
+
+  if (uncovered.length === 0) {
+    return {
+      nextNotices: activated.next,
+      createdNotice: null,
+      activatedNoticeCount: activated.activatedCount,
+      uncoveredCount: 0,
+    };
+  }
+
+  const effectiveDate = nowIso.slice(0, 10);
+  const reviewDate = new Date(Date.parse(nowIso) || Date.now());
+  reviewDate.setUTCDate(reviewDate.getUTCDate() + 30);
+  const reviewDueDate = reviewDate.toISOString().slice(0, 10);
+
+  const createdNotice = createAgencyBurnNotice(
+    {
+      title: `Active All-Agency Standing Burn Notice Coverage (${uncovered.length} Desk${uncovered.length === 1 ? '' : 's'})`,
+      severity: 'HIGH',
+      targetType: 'external-source',
+      targetRef: 'All Active Partner Agencies — EIN 43-3387304 / JONB Verification & Boundary Standing Advisory',
+      reason: 'unverified-source',
+      issuerId: issuer.id,
+      recipientAgencyIds: uncovered.map((ag) => ag.id),
+      distributionChannel: 'ICS-205 Redundant Multi-Channel Alert',
+      summary:
+        'Standing active advisory extending DocuLedger verification, spoofed-sender quarantine, and IRS Pub 4557 / public CJIS-aligned boundary controls across all uncovered partner agency desks.',
+      requiredAction:
+        'Confirm sender identity (EIN 43-3387304 · JONB), reject unverified or unredacted external submissions, and log acknowledgment for active agency coverage tracking.',
+      effectiveDate,
+      reviewDueDate,
+      note: `Auto-generated via Activate All-Agency Coverage for ${uncovered.length} previously uncovered active agency desk(s).`,
+    },
+    issuer,
+    agencies,
+    activated.next,
+    nowIso
+  );
+
+  return {
+    nextNotices: [createdNotice, ...activated.next],
+    createdNotice,
+    activatedNoticeCount: activated.activatedCount,
+    uncoveredCount: uncovered.length,
+  };
+}
+
 

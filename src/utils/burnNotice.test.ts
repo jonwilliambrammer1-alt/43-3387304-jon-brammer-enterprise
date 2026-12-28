@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   acknowledgeBurnNotice,
+  activateAllBurnIssuers,
+  activateAllBurnNotices,
   computeBurnNoticeMetrics,
   createBurnNoticeIssuer,
   createBurnNoticeRecord,
@@ -161,3 +163,32 @@ test('filterBurnNotices and computeBurnNoticeMetrics stay consistent', () => {
   assert.equal(metrics.overdueReview, 1);
   assert.equal(metrics.activeIssuers, 3);
 });
+
+test('activateAllBurnNotices and activateAllBurnIssuers restore all records to ACTIVE idempotently', () => {
+  const result = activateAllBurnNotices(
+    INITIAL_BURN_NOTICES,
+    'Office of the Executive Director',
+    '2026-12-28T12:00:00.000Z'
+  );
+  assert.equal(result.activatedCount, 2);
+  assert.ok(result.next.every((n) => n.status === 'ACTIVE'));
+  assert.equal(result.next[0], INITIAL_BURN_NOTICES[0]);
+  assert.equal(result.next[1].timeline[0].action, 'STATUS_CHANGED');
+  assert.equal(result.next[1].timeline[0].toStatus, 'ACTIVE');
+  assert.equal(result.next[2].timeline[0].fromStatus, 'CONTAINED');
+
+  const secondPass = activateAllBurnNotices(result.next, 'Office of the Executive Director');
+  assert.equal(secondPass.activatedCount, 0);
+  assert.equal(secondPass.next, result.next);
+
+  const mixedIssuers = INITIAL_BURN_ISSUERS.map((iss, idx) =>
+    idx === 1 ? { ...iss, status: 'SUSPENDED' as const } : idx === 2 ? { ...iss, status: 'RETIRED' as const } : iss
+  );
+  const reactivated = activateAllBurnIssuers(mixedIssuers);
+  assert.equal(reactivated.activatedCount, 2);
+  assert.ok(reactivated.next.every((iss) => iss.status === 'ACTIVE'));
+
+  const issuersSecondPass = activateAllBurnIssuers(reactivated.next);
+  assert.equal(issuersSecondPass.activatedCount, 0);
+});
+
