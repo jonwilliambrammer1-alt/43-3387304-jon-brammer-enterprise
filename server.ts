@@ -123,6 +123,7 @@ interface CombinedPdfCache {
 
 let cachedBaseCombinedPdf: CombinedPdfCache | null = null;
 
+let cachedAiClient: GoogleGenAI | null = null;
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -130,14 +131,206 @@ function getAiClient(): GoogleGenAI {
       'GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.'
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
+    });
+  }
+  return cachedAiClient;
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (status === 503 || status === 502 || status === 504) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('socket hang up')
+  );
+}
+
+function isQuotaError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  if (status === 429) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('resource_exhausted') || msg.includes('429') || msg.includes('quota');
+}
+
+function hasGoogleSearchTool(tools: unknown): boolean {
+  return (
+    Array.isArray(tools) &&
+    tools.some(
+      (t) => t && typeof t === 'object' && 'googleSearch' in (t as Record<string, unknown>)
+    )
+  );
+}
+
+function stripGoogleSearchTool(tools: unknown[]): unknown[] {
+  return tools.filter(
+    (t) => !(t && typeof t === 'object' && 'googleSearch' in (t as Record<string, unknown>))
+  );
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
   });
+}
+
+function isTimeoutError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('timed out') || msg.includes('timeout');
+}
+
+function getDefaultFallbackModels(model: string | undefined): string[] {
+  if (model === 'gemini-4-hydrogen') {
+    return ['gemini-3.5-flash-lite'];
+  }
+  return [];
+}
+
+function capThinkingForFallback(
+  config: Parameters<GoogleGenAI['models']['generateContent']>[0]['config']
+): Parameters<GoogleGenAI['models']['generateContent']>[0]['config'] {
+  if (!config) return config;
+  const level = config.thinkingConfig?.thinkingLevel;
+  if (
+    level === ThinkingLevel.HIGH ||
+    level === ThinkingLevel.MEDIUM
+  ) {
+    return {
+      ...config,
+      thinkingConfig: {
+        ...config.thinkingConfig,
+        thinkingLevel: ThinkingLevel.LOW,
+      },
+    };
+  }
+  return config;
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0],
+  options: {
+    timeoutMs?: number;
+    primaryTimeoutMs?: number;
+    maxRetries?: number;
+    fallbackModels?: string[];
+    label?: string;
+  } = {}
+): Promise<{
+  response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+  groundingFallbackNote: string | null;
+  usedModel: string;
+  modelFallbackNote: string | null;
+}> {
+  const timeoutMs = options.timeoutMs ?? 60000;
+  const maxRetries = options.maxRetries ?? 2;
+  const label = options.label ?? 'Gemini request';
+  const primaryModel = typeof params.model === 'string' ? params.model : 'gemini-4-hydrogen';
+  const fallbacks =
+    options.fallbackModels ?? getDefaultFallbackModels(primaryModel);
+  const modelChain = [primaryModel, ...fallbacks.filter((m) => m !== primaryModel)];
+
+  let activeParams = params;
+  let groundingFallbackNote: string | null = null;
+  let lastErr: unknown;
+
+  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    const model = modelChain[mIdx];
+    const hasNextModel = mIdx < modelChain.length - 1;
+    const isFallback = mIdx > 0;
+    const modelTimeoutMs = hasNextModel
+      ? Math.min(options.primaryTimeoutMs ?? 15000, timeoutMs)
+      : timeoutMs;
+    const retriesForModel = hasNextModel ? 1 : maxRetries;
+
+    let modelConfig = activeParams.config;
+    if (isFallback && model === 'gemini-3.5-flash-lite') {
+      modelConfig = capThinkingForFallback(modelConfig);
+    }
+    activeParams = { ...activeParams, model, config: modelConfig };
+
+    for (let attempt = 0; attempt <= retriesForModel; attempt++) {
+      try {
+        const response = await withTimeout(
+          ai.models.generateContent(activeParams),
+          modelTimeoutMs,
+          label
+        );
+        const modelFallbackNote = isFallback
+          ? `Primary model (${primaryModel}) was temporarily unavailable; completed live via ${model}.`
+          : null;
+        return { response, groundingFallbackNote, usedModel: model, modelFallbackNote };
+      } catch (err) {
+        lastErr = err;
+        const currentTools = activeParams.config?.tools;
+        if (
+          !groundingFallbackNote &&
+          hasGoogleSearchTool(currentTools) &&
+          isQuotaError(err)
+        ) {
+          const remainingTools = stripGoogleSearchTool(currentTools as unknown[]);
+          const nextConfig = { ...(activeParams.config ?? {}) };
+          if (remainingTools.length > 0) {
+            nextConfig.tools = remainingTools as typeof nextConfig.tools;
+          } else {
+            delete nextConfig.tools;
+          }
+          if ('toolConfig' in nextConfig && remainingTools.length === 0) {
+            delete nextConfig.toolConfig;
+          }
+          activeParams = { ...activeParams, config: nextConfig };
+          groundingFallbackNote =
+            'Web Search Grounding quota reached (HTTP 429); completed using combined Master PDF and live OpenFEMA/DOJ/FCC tools.';
+          continue;
+        }
+
+        const retryable = isTransientGeminiError(err);
+        const timedOut = isTimeoutError(err);
+
+        if (attempt < retriesForModel && retryable) {
+          const delayMs = 450 * Math.pow(2, attempt);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+
+        if (hasNextModel && (retryable || timedOut)) {
+          break;
+        }
+
+        throw err;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(`${label} failed after retries.`);
 }
 
 let cachedDecisionsClient: GoogleGenAI | null = null;
@@ -299,8 +492,30 @@ function formatPdfBuildError(err: unknown): { status: number; message: string } 
   };
 }
 
+function extractReadableErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: { message?: string } | string; message?: string };
+      if (typeof parsed?.error === 'object' && parsed.error?.message) {
+        return parsed.error.message;
+      }
+      if (typeof parsed?.error === 'string' && parsed.error) {
+        return parsed.error;
+      }
+      if (typeof parsed?.message === 'string' && parsed.message) {
+        return parsed.message;
+      }
+    } catch {
+      // Fall through to raw message
+    }
+  }
+  return raw;
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
-  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawMessage = extractReadableErrorMessage(err);
   const lower = rawMessage.toLowerCase();
 
   if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
@@ -333,6 +548,24 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
     return {
       status: 404,
       message: 'Requested Gemini model endpoint was not found. Please verify model availability.',
+    };
+  }
+  if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('aborted')) {
+    return {
+      status: 504,
+      message: 'The Gemini request timed out while waiting for a response. Please retry.',
+    };
+  }
+  if (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Gemini is temporarily experiencing high demand. Please retry in a few seconds.',
     };
   }
   return {
@@ -2168,17 +2401,50 @@ Core Behavioral Laws:
       let currentContents = [...contents];
       let finalReply = '';
 
+      let currentTools = tools;
+      let currentToolConfig = toolConfig;
+      let recordedGroundingFallback = false;
+      let activeModel = 'gemini-4-hydrogen';
+      let recordedModelFallback = false;
+
       for (let round = 0; round < 4; round++) {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: currentContents,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            tools,
-            ...(toolConfig ? { toolConfig } : {}),
-          },
-        });
+        const { response, groundingFallbackNote, usedModel, modelFallbackNote } =
+          await generateContentWithRetry(
+            ai,
+            {
+              model: activeModel,
+              contents: currentContents,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                tools: currentTools,
+                ...(currentToolConfig ? { toolConfig: currentToolConfig } : {}),
+              },
+            },
+            {
+              primaryTimeoutMs: 14000,
+              timeoutMs: 45000,
+              maxRetries: 2,
+              label: 'Command Core reasoning',
+            }
+          );
+        activeModel = usedModel;
+        if (modelFallbackNote && !recordedModelFallback) {
+          recordedModelFallback = true;
+          actionsExecuted.push({
+            tool: 'Model Failover Notice',
+            summary: modelFallbackNote,
+          });
+        }
+        if (groundingFallbackNote && !recordedGroundingFallback) {
+          recordedGroundingFallback = true;
+          currentTools = [{ functionDeclarations: intelligenceTools }];
+          currentToolConfig = undefined;
+          actionsExecuted.push({
+            tool: 'Search Grounding Notice',
+            summary: groundingFallbackNote,
+          });
+        }
 
         const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks;
         if (Array.isArray(chunks)) {
@@ -2430,34 +2696,38 @@ Core Behavioral Laws:
       const base64Data = resolvePdfBase64(pdfBase64, activeFileName || fileName, useDefaultPdf);
       const ai = getAiClient();
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: base64Data,
+      const { response } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: base64Data,
+                },
               },
-            },
-            {
-              text: `Analyze this official PDF document (${fileName || activeFileName || 'uploaded document'}) thoroughly and extract all structured entity details, identifiers, compliance obligations, referenced forms/publications, risk flags, and 4 sharp follow-up directives.
+              {
+                text: `Analyze this official PDF document (${fileName || activeFileName || 'uploaded document'}) thoroughly and extract all structured entity details, identifiers, compliance obligations, referenced forms/publications, risk flags, and 4 sharp follow-up directives.
 
 For extractedFields.category, strictly use one of: "entity", "identifier", "compliance", "contact".
 For referencedForms.urgency, strictly use one of: "immediate", "annual", "reference".
 For riskFlags.severity, strictly use one of: "critical", "warning", "info".
 Ensure exact fidelity to every number, EIN, name control, address, form code, CEU, clock hour, and date written in the PDF.`,
-            },
-          ],
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'You are a precision legal-compliance, credential, and tax document extraction engine. Never invent fields not supported by the PDF; use "Not specified" if absent.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: analysisSchema,
+          },
         },
-        config: {
-          systemInstruction:
-            'You are a precision legal-compliance, credential, and tax document extraction engine. Never invent fields not supported by the PDF; use "Not specified" if absent.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: analysisSchema,
-        },
-      });
+        { timeoutMs: 60000, maxRetries: 2, label: 'PDF analysis' }
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
       res.json({ analysis: parsed });
@@ -2476,37 +2746,41 @@ Ensure exact fidelity to every number, EIN, name control, address, form code, CE
       );
       const ai = getAiClient();
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: base64Data,
+      const { response } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: base64Data,
+                },
               },
-            },
-            {
-              text: `${corpusContext}
+              {
+                text: `${corpusContext}
 
 Generate a comprehensive, sequenced 6-to-8 step compliance and organizational execution roadmap grounded strictly in the attached PDF and the merged ${CORPUS_STATS.totalFiles}-PDF (${CORPUS_STATS.totalPages}-page) corpus above.${
-                focusArea ? ` Focus especially on: ${focusArea}.` : ''
-              }
+                  focusArea ? ` Focus especially on: ${focusArea}.` : ''
+                }
 
 Include concrete IRS/government forms, Edovo retake completions if relevant, IACET credential positioning, specific timing windows, and exact verification criteria.
 For priority, strictly use one of: "high", "medium", "standard".
 Set unique slug ids like "step-1", "step-2", etc.`,
-            },
-          ],
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'You are a senior tax-exempt compliance and organizational readiness architect. Produce crisp, practical, step-by-step obligations grounded in the merged corpus and attached PDF.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            responseMimeType: 'application/json',
+            responseSchema: roadmapSchema,
+          },
         },
-        config: {
-          systemInstruction:
-            'You are a senior tax-exempt compliance and organizational readiness architect. Produce crisp, practical, step-by-step obligations grounded in the merged corpus and attached PDF.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema: roadmapSchema,
-        },
-      });
+        { timeoutMs: 75000, maxRetries: 2, label: 'Compliance roadmap generation' }
+      );
 
       const steps = JSON.parse((response.text ?? '[]').trim());
       res.json({ steps });
@@ -2545,33 +2819,37 @@ Set unique slug ids like "step-1", "step-2", etc.`,
           : '';
       const ai = getAiClient();
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: combined.base64,
+      const { response } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: combined.base64,
+                },
               },
-            },
-            {
-              text: `${corpusContext}${unBlock}
+              {
+                text: `${corpusContext}${unBlock}
 
 Draft a polished, ready-to-use "${templateType}" document synthesizing exact entity details (JON BRAMMER ENTERPRISE GOVERNMENT, EIN 43-3387304, Name Control JONB, 3801 South First St, Austin, TX 78704, Dec 09, 2026) and verified credentials from the combined ${combined.totalPages}-page Master PDF.
 Output Language Requirement: Write the entire document naturally and professionally in **${langMeta.englishName} (${langMeta.nativeName})**. Keep official legal entity names ("JON BRAMMER ENTERPRISE GOVERNMENT"), EIN ("43-3387304"), Name Control ("JONB"), Austin TX address, IRS form numbers (CP575E, 1023, 990), and certificate codes (e.g., RAKK7UK, N96L8TK, EWT9VNK, LDN368K) verbatim for legal accuracy.
 ${customNotes ? `Additional instructions: ${customNotes}` : ''}
 
 Format cleanly in Markdown with clear placeholders in [BRACKETS] only where information is genuinely absent from the corpus. Do not wrap the whole output in a code block.`,
-            },
-          ],
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'You are JB-EG Core, authoring formal institutional correspondence, grant capability statements, SOPs, and governance policies directly from the combined Master PDF. When public UN governance standards are attached, apply them strictly to structure and enrich the drafted document without inventing nonexistent UN bodies.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          },
         },
-        config: {
-          systemInstruction:
-            'You are JB-EG Core, authoring formal institutional correspondence, grant capability statements, SOPs, and governance policies directly from the combined Master PDF. When public UN governance standards are attached, apply them strictly to structure and enrich the drafted document without inventing nonexistent UN bodies.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        },
-      });
+        { timeoutMs: 75000, maxRetries: 2, label: 'Document draft generation' }
+      );
 
       res.json({
         draft: response.text ?? '',
@@ -2595,12 +2873,14 @@ Format cleanly in Markdown with clear placeholders in [BRACKETS] only where info
       const langMeta = getUnLanguageMeta((targetLanguage as UnLanguageCode) || 'en');
       const ai = getAiClient();
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              text: `Translate the following institutional Markdown document accurately into **${langMeta.englishName} (${langMeta.nativeName})**, one of the six official United Nations languages.
+      const { response, usedModel } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                text: `Translate the following institutional Markdown document accurately into **${langMeta.englishName} (${langMeta.nativeName})**, one of the six official United Nations languages.
 
 Strict Preservation Rules:
 1. Preserve all Markdown headings, bullet lists, tables, and formatting cleanly without wrapping in a code fence.
@@ -2609,19 +2889,22 @@ Strict Preservation Rules:
 
 Document to translate:
 ${content}`,
-            },
-          ],
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'You are a precision UN-standard institutional translator across Arabic, Chinese, English, French, Russian, and Spanish. Preserve Markdown structure and legal identifiers verbatim.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
         },
-        config: {
-          systemInstruction:
-            'You are a precision UN-standard institutional translator across Arabic, Chinese, English, French, Russian, and Spanish. Preserve Markdown structure and legal identifiers verbatim.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+        { primaryTimeoutMs: 12000, timeoutMs: 35000, maxRetries: 2, label: 'UN translation' }
+      );
 
       res.json({
         translatedContent: response.text ?? content,
         language: langMeta.code,
+        model: usedModel,
       });
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -3182,18 +3465,20 @@ ${content}`,
       const enclaveSummary = quantumEnclave.getStatusSummary();
       const ai = getAiClient();
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: combined.base64,
+      const { response } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: combined.base64,
+                },
               },
-            },
-            {
-              text: `${corpusContext}
+              {
+                text: `${corpusContext}
 
 === GOVERNMENT-ONLY NEURAL COMMUNICATION TASK ===
 Access Policy: OFFICIAL GOVERNMENT ACCESS ONLY — PUBLIC/COMMERCIAL DISTRIBUTION RESTRICTED
@@ -3234,17 +3519,19 @@ Strict Requirements:
    - Complete Credential Authority Schedule explicitly synthesizing ALL ${boundCerts.length} bound certifications (grouping passed competencies, ${totalBoundHours} clock hours / ${totalBoundCeus} CEUs, and transparently noting the 3 Edovo legal modules marked "Needs Improvement" for full accuracy)
    - Post-Quantum Cryptographic Seal & Government-Only Access Governance (detailing ML-KEM-1024 + X25519 + AES-256-GCM confidentiality, dual ML-DSA-65 + Ed25519 authenticity, and public CJIS / Pub 4557 / NIST SP 800-53 boundary controls; clearly stating the enclave is a software process-memory cryptographic enclave, not hardware SGX/classified networks).
 4. Write in ${langMeta.englishName} (${langMeta.nativeName}) while preserving exact entity names, EIN 43-3387304, JONB, and certificate codes verbatim.`,
-            },
-          ],
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              `You are JB-EG Core Neural Communications Engine authoring a Government-Access-Only institutional communication backed by all bound certifications in the ${CORPUS_STATS.totalPages}-page Master PDF (${CORPUS_STATS.totalFiles} files) and sealed in a post-quantum Node.js software cryptographic enclave. Never fabricate classified clearance, hardware TEE attestation, biological/human wireless neural links, or restricted federal network access; maintain 100% factual fidelity to EIN 43-3387304 and the exact certificate codes.`,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: neuralCommSchema,
+          },
         },
-        config: {
-          systemInstruction:
-            `You are JB-EG Core Neural Communications Engine authoring a Government-Access-Only institutional communication backed by all bound certifications in the ${CORPUS_STATS.totalPages}-page Master PDF (${CORPUS_STATS.totalFiles} files) and sealed in a post-quantum Node.js software cryptographic enclave. Never fabricate classified clearance, hardware TEE attestation, biological/human wireless neural links, or restricted federal network access; maintain 100% factual fidelity to EIN 43-3387304 and the exact certificate codes.`,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          responseMimeType: 'application/json',
-          responseSchema: neuralCommSchema,
-        },
-      });
+        { timeoutMs: 75000, maxRetries: 2, label: 'Neural GovComm dispatch generation' }
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
       const dispatchId = parsed.dispatchId || `JBEG-GOV-${Date.now().toString().slice(-6)}`;
@@ -3328,30 +3615,34 @@ Strict Requirements:
       const clippedScript = scriptText.trim().slice(0, 2400);
 
       const ttsAi = getTtsClient();
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: clippedScript,
-                speechMetadata: {
-                  style: 'Clear, authoritative U.S. government executive briefing anchor',
+      const { response } = await generateContentWithRetry(
+        ttsAi,
+        {
+          model: 'gemini-3.8-flash-lite-tts',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: clippedScript,
+                  speechMetadata: {
+                    style: 'Clear, authoritative U.S. government executive briefing anchor',
+                  },
                 },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: safeVoice },
             },
           },
         },
-      });
+        { timeoutMs: 45000, maxRetries: 2, label: 'Neural TTS synthesis' }
+      );
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -3699,18 +3990,21 @@ Strict Requirements:
 
       const tAi0 = performance.now();
       const ai = getAiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: corpusRes.combined.base64,
-              },
-            },
-            {
-              text: `${corpusContext}
+      const { response, groundingFallbackNote, usedModel, modelFallbackNote } =
+        await generateContentWithRetry(
+          ai,
+          {
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'application/pdf',
+                    data: corpusRes.combined.base64,
+                  },
+                },
+                {
+                  text: `${corpusContext}
 
 === UNIFIED MULTI-API LIVE SNAPSHOT ===
 1. Combined Master PDF: ${corpusRes.combined.totalFiles} merged PDFs, ${corpusRes.combined.totalPages} pages.
@@ -3731,22 +4025,29 @@ ${buildFccCommunicationDirectiveBlock()}
 - Localized Daily Backup Snapshots: ${enclaveRes.backups.length}
 - Verification Audit Log Entries: ${enclaveRes.logs.length}
 - Neural Broadcast Bulletins: ${enclaveRes.broadcasts.length} (${enclaveRes.broadcasts.filter((b) => b.status === 'ACTIVE').length} active)
-- Note on Gemini 4 Neon: Inactive in this session because paid API key setup was declined; running on Gemini 4 Hydrogen + Gemini 3.8 Flash Lite TTS.
+- Note on Gemini 4 Neon: Inactive in this session because paid API key setup was declined; running on Gemini 4 Hydrogen (with Gemini 3.5 Flash Lite failover) + Gemini 3.8 Flash Lite TTS.
 
 Output Language: ${langMeta.englishName} (${langMeta.nativeName}) — preserve EIN 43-3387304, JONB, and certificate codes verbatim.
 
 Unified Synthesis Directive:
 ${cleanPrompt}`,
+                },
+              ],
             },
-          ],
-        },
-        config: {
-          systemInstruction:
-            'You are JB-EG Core Unified API Orchestrator. Synthesize verified entity & credential records from the combined Master PDF with the live OpenFEMA, public DOJ Open Data, Post-Quantum Enclave state, Daily Backup records, and Google Search Grounding into one clear, strictly factual executive brief. Clearly separate primary evidence from analytic judgments (ICD 203 confidence levels) and never fabricate restricted network access.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-          tools: [{ googleSearch: {} }],
-        },
-      });
+            config: {
+              systemInstruction:
+                'You are JB-EG Core Unified API Orchestrator. Synthesize verified entity & credential records from the combined Master PDF with the live OpenFEMA, public DOJ Open Data, Post-Quantum Enclave state, Daily Backup records, and Google Search Grounding into one clear, strictly factual executive brief. Clearly separate primary evidence from analytic judgments (ICD 203 confidence levels) and never fabricate restricted network access.',
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+              tools: [{ googleSearch: {} }],
+            },
+          },
+          {
+            primaryTimeoutMs: 18000,
+            timeoutMs: 55000,
+            maxRetries: 2,
+            label: 'Unified API synthesis',
+          }
+        );
       const aiMs = roundLatencyMs(performance.now() - tAi0);
 
       const seenUris = new Set<string>();
@@ -3787,8 +4088,14 @@ ${cleanPrompt}`,
           summary: `Epoch #${enclaveRes.status.activeEpoch} · ${enclaveRes.backups.length} snapshots · ${enclaveRes.broadcasts.length} broadcasts`,
         },
         {
-          tool: 'Gemini 4 Hydrogen',
-          summary: `Unified synthesis + web grounding in ${aiMs}ms (Gemini 4 Neon inactive: paid key required)`,
+          tool: usedModel === 'gemini-3.5-flash-lite' ? 'Gemini 3.5 Flash Lite' : 'Gemini 4 Hydrogen',
+          summary: [
+            `Unified synthesis in ${aiMs}ms`,
+            groundingFallbackNote,
+            modelFallbackNote,
+          ]
+            .filter(Boolean)
+            .join(' · '),
         },
       ];
 
@@ -3796,9 +4103,10 @@ ${cleanPrompt}`,
         reply:
           response.text ||
           'Unified multi-API synthesis completed across Master PDF, OpenFEMA, DOJ Open Data, FCC Public Feed, and Post-Quantum Enclave records.',
-        activeModel: 'gemini-4-hydrogen',
-        neonNote:
-          'Gemini 4 Neon requires a paid API key (setup declined); unified synthesis executed with Gemini 4 Hydrogen.',
+        activeModel: usedModel,
+        neonNote: modelFallbackNote
+          ? `Gemini 4 Neon inactive (paid key required). ${modelFallbackNote}`
+          : 'Gemini 4 Neon requires a paid API key (setup declined); unified synthesis executed with Gemini 4 Hydrogen.',
         combinedSources: {
           corpusPages: corpusRes.combined.totalPages,
           corpusFiles: corpusRes.combined.totalFiles,
@@ -3967,58 +4275,64 @@ ${cleanPrompt}`,
         focusQuery: typeof focusQuery === 'string' ? focusQuery.trim().slice(0, 300) : '',
       };
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        store: false,
-        system_instruction:
-          'You are an executive compliance & ML audit analyst reviewing a structured JSON snapshot of a nonprofit/enterprise government record ledger (IRS CP575E notice, training credentials, open directives, Burn Notices, and TF-IDF corpus clusters). Base every statement strictly on the provided snapshot—never invent statutes, credentials, or filing statuses not evidenced in the input. Keep findings crisp, actionable, and concise.',
-        input: `Audit this compliance snapshot and return a structured JSON assessment.\n\n${JSON.stringify(contextPayload).slice(0, 50000)}`,
-        generation_config: {
-          thinking_level: 'medium',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              executiveSummary: { type: 'string' },
-              expandedSearchTerms: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              priorityActions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    title: { type: 'string' },
-                    severity: {
-                      type: 'string',
-                      enum: ['critical', 'high', 'medium'],
-                    },
-                    rationale: { type: 'string' },
-                    targetArea: { type: 'string' },
-                  },
-                  required: ['title', 'severity', 'rationale', 'targetArea'],
+      const { response, usedModel } = await generateContentWithRetry(
+        ai,
+        {
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Audit this compliance snapshot and return a structured JSON assessment.\n\n${JSON.stringify(contextPayload).slice(0, 50000)}`,
                 },
-              },
-              forecastNote: { type: 'string' },
+              ],
             },
-            required: [
-              'executiveSummary',
-              'expandedSearchTerms',
-              'priorityActions',
-              'forecastNote',
-            ],
+          ],
+          config: {
+            systemInstruction:
+              'You are an executive compliance & ML audit analyst reviewing a structured JSON snapshot of a nonprofit/enterprise government record ledger (IRS CP575E notice, training credentials, open directives, Burn Notices, and TF-IDF corpus clusters). Base every statement strictly on the provided snapshot—never invent statutes, credentials, or filing statuses not evidenced in the input. Keep findings crisp, actionable, and concise.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                executiveSummary: { type: Type.STRING },
+                expandedSearchTerms: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                priorityActions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      severity: {
+                        type: Type.STRING,
+                        enum: ['critical', 'high', 'medium'],
+                      },
+                      rationale: { type: Type.STRING },
+                      targetArea: { type: Type.STRING },
+                    },
+                    required: ['title', 'severity', 'rationale', 'targetArea'],
+                  },
+                },
+                forecastNote: { type: Type.STRING },
+              },
+              required: [
+                'executiveSummary',
+                'expandedSearchTerms',
+                'priorityActions',
+                'forecastNote',
+              ],
+            },
           },
         },
-      });
+        { primaryTimeoutMs: 12000, timeoutMs: 35000, maxRetries: 2, label: 'Gemini AI Audit' }
+      );
 
-      const rawText =
-        typeof (interaction as { output_text?: string }).output_text === 'string'
-          ? (interaction as { output_text: string }).output_text.trim()
-          : '';
+      const rawText = (response.text ?? '').trim();
       if (!rawText) {
         res.status(502).json({ error: 'Gemini AI Audit returned an empty response.' });
         return;
@@ -4036,7 +4350,7 @@ ${cleanPrompt}`,
       }
 
       res.json({
-        model: 'gemini-helium',
+        model: usedModel,
         latencyMs: roundLatencyMs(performance.now() - t0),
         evaluatedAtIso: new Date().toISOString(),
         audit,
