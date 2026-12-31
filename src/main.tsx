@@ -14,8 +14,27 @@ createRoot(document.getElementById('root')!).render(
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
-      // Ignore registration failures in restricted preview frames
-    });
+    if (import.meta.env.PROD) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {
+        // Ignore registration failures in restricted preview frames
+      });
+    } else {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((registrations) => Promise.all(registrations.map((reg) => reg.unregister())))
+        .catch(() => undefined);
+      if ('caches' in window) {
+        caches
+          .keys()
+          .then((keys) =>
+            Promise.all(
+              keys
+                .filter((key) => key.startsWith('doculedger-shell-'))
+                .map((key) => caches.delete(key))
+            )
+          )
+          .catch(() => undefined);
+      }
+    }
   });
 }

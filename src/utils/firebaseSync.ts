@@ -248,12 +248,15 @@ export interface PullSyncResult {
   pulledAtIso: string;
 }
 
+const inFlightUserDocEnsures = new Map<string, Promise<void>>();
+const syncedUserDocSignatures = new Map<string, string>();
+
 export async function ensureUserDocs(user: User): Promise<void> {
   const uid = user.uid;
-  const userPath = `users/${uid}`;
-  const privatePath = `users/${uid}/private/info`;
-  const userRef = doc(db, 'users', uid);
-  const privateRef = doc(db, 'users', uid, 'private', 'info');
+  const existingInFlight = inFlightUserDocEnsures.get(uid);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
 
   const safeDisplayName = ensureMinLength(
     user.displayName || user.email?.split('@')[0] || 'Enterprise Operator',
@@ -262,9 +265,26 @@ export async function ensureUserDocs(user: User): Promise<void> {
     'Enterprise Operator'
   );
   const safePhotoUrl = user.photoURL ? clampText(user.photoURL, 500) : undefined;
+  const safeEmail = user.email ? clampText(user.email, 254) : '';
+  const signature = `${safeDisplayName}|${safePhotoUrl ?? ''}|${safeEmail}`;
 
-  try {
-    const existingProfile = await getDoc(userRef);
+  if (syncedUserDocSignatures.get(uid) === signature) {
+    return;
+  }
+
+  const promise = (async () => {
+    const userPath = `users/${uid}`;
+    const privatePath = `users/${uid}/private/info`;
+    const userRef = doc(db, 'users', uid);
+    const privateRef = doc(db, 'users', uid, 'private', 'info');
+
+    let existingProfile;
+    try {
+      existingProfile = await getDoc(userRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, userPath);
+    }
+
     if (!existingProfile.exists()) {
       const profileData: Record<string, unknown> = {
         uid,
@@ -276,40 +296,69 @@ export async function ensureUserDocs(user: User): Promise<void> {
       if (safePhotoUrl) {
         profileData.photoUrl = safePhotoUrl;
       }
-      await setDoc(userRef, profileData);
+      try {
+        await setDoc(userRef, profileData);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, userPath);
+      }
     } else {
-      const updateData: Record<string, unknown> = {
-        displayName: safeDisplayName,
-        updatedAt: serverTimestamp(),
-      };
-      if (safePhotoUrl) {
-        updateData.photoUrl = safePhotoUrl;
+      const current = existingProfile.data();
+      const needsNameUpdate = current?.displayName !== safeDisplayName;
+      const needsPhotoUpdate = Boolean(safePhotoUrl) && current?.photoUrl !== safePhotoUrl;
+      if (needsNameUpdate || needsPhotoUpdate) {
+        const updateData: Record<string, unknown> = {
+          displayName: safeDisplayName,
+          updatedAt: serverTimestamp(),
+        };
+        if (safePhotoUrl) {
+          updateData.photoUrl = safePhotoUrl;
+        }
+        try {
+          await updateDoc(userRef, updateData);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, userPath);
+        }
       }
-      await updateDoc(userRef, updateData);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, userPath);
-  }
 
-  if (user.email) {
-    try {
-      const safeEmail = clampText(user.email, 254);
-      const existingPrivate = await getDoc(privateRef);
-      if (!existingPrivate.exists()) {
-        await setDoc(privateRef, {
-          uid,
-          email: safeEmail,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await updateDoc(privateRef, {
-          email: safeEmail,
-          updatedAt: serverTimestamp(),
-        });
+    if (safeEmail) {
+      let existingPrivate;
+      try {
+        existingPrivate = await getDoc(privateRef);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, privatePath);
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, privatePath);
+
+      if (!existingPrivate.exists()) {
+        try {
+          await setDoc(privateRef, {
+            uid,
+            email: safeEmail,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, privatePath);
+        }
+      } else if (existingPrivate.data()?.email !== safeEmail) {
+        try {
+          await updateDoc(privateRef, {
+            email: safeEmail,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, privatePath);
+        }
+      }
     }
+
+    syncedUserDocSignatures.set(uid, signature);
+  })();
+
+  inFlightUserDocEnsures.set(uid, promise);
+  try {
+    await promise;
+  } finally {
+    inFlightUserDocEnsures.delete(uid);
   }
 }
 
@@ -345,7 +394,8 @@ export async function pushWorkspaceToCloud(
   }
 
   type BatchOp = (batch: ReturnType<typeof writeBatch>) => void;
-  const ops: BatchOp[] = [];
+  const agencyOps: BatchOp[] = [];
+  const directiveOps: BatchOp[] = [];
 
   let agenciesCount = 0;
   let noticesCount = 0;
@@ -360,7 +410,7 @@ export async function pushWorkspaceToCloud(
     if (existingAgencyIds.has(payload.id)) {
       const { name, acronym, jurisdiction, division, liaisonName, contactChannel, status, notes } =
         payload;
-      ops.push((batch) =>
+      agencyOps.push((batch) =>
         batch.update(ref, {
           name,
           acronym,
@@ -374,7 +424,7 @@ export async function pushWorkspaceToCloud(
         })
       );
     } else {
-      ops.push((batch) =>
+      agencyOps.push((batch) =>
         batch.set(ref, {
           ...payload,
           createdAt: serverTimestamp(),
@@ -391,7 +441,7 @@ export async function pushWorkspaceToCloud(
     const ref = doc(db, 'users', uid, 'directives', payload.id);
     if (existingDirectiveIds.has(payload.id)) {
       const { title, priority, category, rationale, sourceCitations, completed } = payload;
-      ops.push((batch) =>
+      directiveOps.push((batch) =>
         batch.update(ref, {
           title,
           priority,
@@ -403,7 +453,7 @@ export async function pushWorkspaceToCloud(
         })
       );
     } else {
-      ops.push((batch) =>
+      directiveOps.push((batch) =>
         batch.set(ref, {
           ...payload,
           createdAt: serverTimestamp(),
@@ -546,15 +596,27 @@ export async function pushWorkspaceToCloud(
     }
   }
 
-  // Commit non-notice ops (agencies + directives) in bounded batches.
-  for (let start = 0; start < ops.length; start += MAX_BATCH_OPS) {
-    const slice = ops.slice(start, start + MAX_BATCH_OPS);
+  // Commit partner agency ops in bounded batches with exact path diagnostics.
+  for (let start = 0; start < agencyOps.length; start += MAX_BATCH_OPS) {
+    const slice = agencyOps.slice(start, start + MAX_BATCH_OPS);
     const batch = writeBatch(db);
     slice.forEach((op) => op(batch));
     try {
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/agencyPartners`);
+    }
+  }
+
+  // Commit directive ops in bounded batches with exact path diagnostics.
+  for (let start = 0; start < directiveOps.length; start += MAX_BATCH_OPS) {
+    const slice = directiveOps.slice(start, start + MAX_BATCH_OPS);
+    const batch = writeBatch(db);
+    slice.forEach((op) => op(batch));
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${uid}/directives`);
     }
   }
 

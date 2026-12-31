@@ -1,4 +1,4 @@
-const CACHE_NAME = 'doculedger-shell-v1';
+const CACHE_NAME = 'doculedger-shell-v2';
 const CORE_ASSETS = [
   '/',
   '/index.html',
@@ -8,6 +8,20 @@ const CORE_ASSETS = [
   '/pwa-512x512.png',
   '/apple-touch-icon.png',
 ];
+
+function isDevModuleRequest(url) {
+  return (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/@vite/') ||
+    url.pathname.startsWith('/@fs/') ||
+    url.pathname.startsWith('/@id/') ||
+    url.pathname === '/@react-refresh' ||
+    url.searchParams.has('v') ||
+    url.searchParams.has('t')
+  );
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -37,7 +51,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/')) return;
+  if (isDevModuleRequest(url)) return;
 
   // Navigation requests: network-first with cached app shell fallback
   if (request.mode === 'navigate') {
@@ -53,12 +67,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: stale-while-revalidate
+  // Only cache same-origin static assets (never JS/TS source modules)
   event.respondWith(
     caches.match(request).then((cached) => {
       const fetchPromise = fetch(request)
         .then((response) => {
-          if (response && response.status === 200) {
+          if (response && response.status === 200 && response.type === 'basic') {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone)).catch(() => undefined);
           }
